@@ -3,13 +3,13 @@ kind: phase
 name: phase-03-videos
 sources_mtime:
   docs/project-plan.md: "2026-12-21T13:56:48-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:43:04-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:48:11-03:00"
   docs/decisions/technical-decisions-openapi-docs-nestjs.md: "2026-12-21T14:01:08-03:00"
   docs/phases/phase-01-configuracao-base/context.md: "2026-12-21T14:01:08-03:00"
   docs/phases/phase-02-auth/context.md: "2026-12-21T14:01:08-03:00"
   docs/phases/phase-02-auth-frontend/context.md: "2026-12-21T14:01:08-03:00"
   .claude/skills/testing-guide-nestjs-project/SKILL.md: "2026-12-21T13:56:48-03:00"
-  docs/phases/phase-03-videos/library-refs.md: "2026-12-22T11:43:04-03:00"
+  docs/phases/phase-03-videos/library-refs.md: "2026-12-22T11:48:11-03:00"
 ---
 
 # phase-03-videos — Context
@@ -54,25 +54,27 @@ _(one row per TD of this slice)_
 | Ref | Source | Scope | Topic | Status | Decision | Libraries |
 |-----|--------|-------|-------|--------|----------|-----------|
 | phase-03-videos/TD-01 | phase | Backend | Object Storage Server for Local Docker | decided | A | — |
+|     └─ Last revision: 2026-12-22 — Image `pgsty/silo:RELEASE.2026-12-16T00-00-00Z` (digest `sha256:... | | | | | | |
 | phase-03-videos/TD-02 | phase | Cross-layer | Large-File Upload Protocol (10GB, resumable) | decided | A | `@aws-sdk/client-s3`, `@aws-sdk/s3-request-presigner` |
-|     └─ Last revision: 2026-12-22 — The upload start request carries the original file name, the dec... | | | | | | |
+|     └─ Last revision: 2026-12-22 — Owner endpoints (all authenticated, `@SkipThrottle()` per TD-09)... | | | | | | |
 | phase-03-videos/TD-03 | phase | Cross-layer | Storage Access, Buckets/Keys and Public vs Presigned Reads | decided | A | — |
-|     └─ Last revision: 2026-12-22 — Verified with the AWS SDK v3 (`@aws-sdk/client-s3` and `@aws-sdk... | | | | | | |
+|     └─ Last revision: 2026-12-22 — Storage layout: one private bucket named `videos`; the source ob... | | | | | | |
 | phase-03-videos/TD-04 | phase | Backend | Processing Queue Technology | decided | A | `bullmq`, `@nestjs/bullmq`, `ioredis` |
-|     └─ Last revision: 2026-12-22 — Option D was added: BullMQ 6.9 also runs on PostgreSQL (`createP... | | | | | | |
+|     └─ Last revision: 2026-12-22 — Plan-level naming (assistant proposal, not a user decision): the... | | | | | | |
 | phase-03-videos/TD-05 | phase | Backend | Video Worker Runtime and FFmpeg Usage | decided | A | — |
-|     └─ Last revision: 2026-12-22 — The FFmpeg package is installed and pinned in `nestjs-project/Do... | | | | | | |
+|     └─ Last revision: 2026-12-22 — `ffprobe` is run as `ffprobe -v error -print_format json -show_f... | | | | | | |
 | phase-03-videos/TD-06 | phase | Backend | Status Lifecycle, Upload Completion and Failure Handling | decided | A | — |
 |     └─ Last revision: 2026-12-22 — The re-enqueue contract is the one in the first revision of TD-0... | | | | | | |
 | phase-03-videos/TD-07 | phase | Cross-layer | Unique Video URL Identifier | decided | A | — |
-|     └─ Last revision: 2026-12-22 — The `public_id` is the only video identifier exposed outside the... | | | | | | |
+|     └─ Last revision: 2026-12-22 — The `public_id` has 11 characters from a 64-symbol URL-safe alph... | | | | | | |
 | phase-03-videos/TD-08 | phase | Cross-layer | Streaming and Download Delivery | decided | A | — |
-|     └─ Last revision: 2026-12-22 — The authenticated owner endpoint that returns a video's status a... | | | | | | |
+|     └─ Last revision: 2026-12-22 — Public endpoints: `GET /videos/:publicId/stream` returns `{ url,... | | | | | | |
 | phase-03-videos/TD-09 | phase | Backend | Operational Policy Values (sizes, TTLs, expiry, retries) | decided | A | — |
-|     └─ Last revision: 2026-12-22 — The stuck-`processing` rule is: the sweep re-enqueues a video in... | | | | | | |
+|     └─ Last revision: 2026-12-22 — Values (each one an environment key, see TD-10): `VIDEO_MAX_SIZE... | | | | | | |
 | phase-03-videos/TD-10 | phase | Backend | Bucket/CORS Bootstrap and Canonical Env Keys | decided | A | — |
-|     └─ Last revision: 2026-12-22 — In local development the application uses the storage server's r... | | | | | | |
+|     └─ Last revision: 2026-12-22 — Canonical environment keys (the Joi schema, `compose.yaml` and `... | | | | | | |
 | phase-03-videos/TD-11 | phase | Backend | Test Strategy for Queue, Worker, Storage and FFmpeg | decided | A | — |
+|     └─ Last revision: 2026-12-22 — Layers per artifact: entity `Video` integration; `StorageService... | | | | | | |
 
 _Source files:_
 
@@ -101,6 +103,9 @@ _(current-phase TDs only)_
 **Recommendation:** `pgsty/silo`, pinned tag — it is the only candidate that keeps the MinIO semantics the project already assumes, passes the full spike with default CORS, and needs no license key; the archive/fork risk is contained because the application talks plain S3 through `@aws-sdk/client-s3`, so swapping to Option B is a `compose.yaml` and env change. Pin the tag, never `latest`.
 **Libraries:** —
 
+**Revisions:**
+- 2026-12-22 — Image `pgsty/silo:RELEASE.2026-12-16T00-00-00Z` (digest `sha256:e4c99e238f95c277084ff4ea3d1767cda5cd53739d1405d86f5bb6cfa5022d8f`), never `latest`; it runs `server /data` with `MINIO_ROOT_USER` / `MINIO_ROOT_PASSWORD`, listens on port 9000 and includes the `mcli` client. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
+
 ### phase-03-videos/TD-02
 
 **Recommendation:** S3 multipart with presigned part URLs — it is the only option that keeps bytes off the API, supports the 10GB ceiling and resume without a new service, and it is already validated end to end against the chosen storage. Handle the non-idempotent complete by persisting an upload state on the video row (TD-06).
@@ -109,6 +114,7 @@ _(current-phase TDs only)_
 **Revisions:**
 - 2026-12-22 — Size limit fixed at 10 GB = 10,000,000,000 bytes (150 parts of 64 MiB at the limit): the API checks the size declared at the handshake and re-checks it against the storage object size when the upload is completed. The uploader is any authenticated user, uploading to their own channel (the login in `nestjs-project/src/auth/auth.service.ts` already rejects unconfirmed emails, so a valid access token implies a confirmed account), and the accepted content types are `video/mp4` and `video/quicktime`. Rationale: user decisions of 2026-12-21 that were recorded only in the notes of this document, which `plan-build` does not read.
 - 2026-12-22 — The upload start request carries the original file name, the declared size in bytes and the content type, and it does not carry a title; the draft is created with `title` equal to the file name without its extension (editable in Phase 04), and the original file name, declared size and content type are persisted on the video row. Rationale: user decision (AMB-2), avoiding friction at upload start.
+- 2026-12-22 — Owner endpoints (all authenticated, `@SkipThrottle()` per TD-09): `POST /videos` starts the upload (creates the draft and calls `CreateMultipartUpload`; the response carries the `public_id`, the S3 `UploadId`, the part size and the number of parts), `GET /videos/:publicId/upload` returns `ListParts` for resume, `GET /videos/:publicId/upload/parts/:partNumber` returns one presigned `UploadPart` URL, and `POST /videos/:publicId/upload/complete` receives the list of `{ PartNumber, ETag }` and completes the upload. The batch form of the part-URL request mentioned in the options is not part of this phase. The part size is 64 MiB (67,108,864 bytes) and is returned by the API, never chosen by the client. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-03
 
@@ -117,6 +123,7 @@ _(current-phase TDs only)_
 
 **Revisions:**
 - 2026-12-22 — Verified with the AWS SDK v3 (`@aws-sdk/client-s3` and `@aws-sdk/s3-request-presigner` 3.1195.0, `forcePathStyle: true`) against `silo`: server-side calls through the internal endpoint (`CreateMultipartUpload`, `ListParts`, `HeadObject`) and presigned URLs signed with the public endpoint worked; a part uploaded through the public-host URL returned `ETag` and CORS headers; a ranged GET returned 206 with `Content-Range` and the requested `Content-Disposition`; the same URL sent with another host, and an expired URL, both returned 403; a 7-day expiry is accepted by the signer. Rationale: spike `aws_sdk_v3_spike.js`; replaces the earlier evidence that came from `boto3` only.
+- 2026-12-22 — Storage layout: one private bucket named `videos`; the source object key is `videos/{publicId}/source.<extension>` and the thumbnail key is `videos/{publicId}/thumb.jpg`. The bucket CORS rule allows the origin in `STORAGE_CORS_ORIGIN`, the methods `PUT`, `GET` and `HEAD`, all headers, and exposes `ETag`. The API holds two S3 clients: one on `STORAGE_ENDPOINT` for server-side calls and one on `STORAGE_PUBLIC_ENDPOINT` used only to presign. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-04
 
@@ -127,6 +134,7 @@ _(current-phase TDs only)_
 - 2026-12-22 — Jobs are added with `jobId` equal to the video id, `removeOnComplete: true` and `removeOnFail` bounded by a count (1,000 initially, adjustable); failure history lives in the database (the failure reason on the video row), not in the queue; and before re-enqueueing a video stuck in `processing` the reconciliation sweep removes any job that still exists with that id. Rationale: measured with `bullmq` 6.9.0 on Redis 7: adding a job whose `jobId` belongs to a retained completed or failed job creates nothing, while `removeOnComplete: true` or an explicit `job.remove()` lets the same id be added and processed again (validation issue IC-1).
 - 2026-12-22 — Pin `bullmq` 6.9.0, `@nestjs/bullmq` 11.0.5 (CommonJS; peers `bullmq` `^6` and Nest `^11`) and `ioredis` (6.2.0 in the spike; `bullmq` declares it an optional peer `>=5.0.0`). `@nestjs/bullmq` 12.x is ESM-only and was not exercised with this CommonJS/Jest backend. Rationale: the three load and ran the full queue spike on Node 25.6.0 (`module_load_spike.js`, `bullmq_spike.js`).
 - 2026-12-22 — Option D was added: BullMQ 6.9 also runs on PostgreSQL (`createPostgresBackend`), measured with the same results as Redis on 12 of 13 checks (it raised no `stalled` event for a job that blocks the event loop); the documentation says Redis is the default and the most battle-tested backend. Option A (BullMQ + Redis) was kept by the user on 2026-12-22 because Redis is the default backend and the queue stays a separate service, as drawn in `docs/diagrams/software-arch.mermaid`. Rationale: the original research compared BullMQ only with a Redis backend and missed this option.
+- 2026-12-22 — Plan-level naming (assistant proposal, not a user decision): the queue is named `video-processing`, the job name is `process-video`, and the job data is `{ videoId }` where `videoId` is the video's internal UUID, which is also the `jobId`. The queue connection reads `REDIS_HOST` and `REDIS_PORT`; the Redis service runs with `--maxmemory-policy noeviction --appendonly yes`. Job attempts, backoff, retention and concurrency come from TD-09.
 
 ### phase-03-videos/TD-05
 
@@ -137,6 +145,7 @@ _(current-phase TDs only)_
 - 2026-12-22 — Accepted formats are MOV and MP4 only (`video/mp4`, `video/quicktime`) and the worker checks the container, not the codec: the `ffprobe` `format_name` must belong to the `mov,mp4,m4a,3gp,3g2,mj2` family, a video stream must exist, and `format.tags.major_brand` must be consistent with the declared content type (measured: `isom` for an MP4 and `qt  ` for MOV files, while `format_name` is identical for both). A MOV or MP4 whose video codec a browser cannot decode (for example HEVC or ProRes) is accepted and marked `ready` and may not play; the accepted `major_brand` set must be defined from real camera and phone samples, because only FFmpeg-generated files were measured; a file that fails the check ends as `error` through `UnrecoverableError`. Rationale: user decision of 2026-12-21, recorded only in the notes of this document, which `plan-build` does not read.
 - 2026-12-22 — The worker persists `duration_seconds`, `width`, `height` and `video_codec` as columns of the video row and the remaining `ffprobe` fields (container name, `major_brand`, bit rate, frame rate, size and audio stream data) as one JSONB column named `metadata`. Rationale: user decision (AMB-3): columns for what listings and filters will need, JSONB for the rest without a migration per new field.
 - 2026-12-22 — The FFmpeg package is installed and pinned in `nestjs-project/Dockerfile.dev` (the Debian package; version 5.1.9 was measured), and the worker Compose service reuses that image with its own command; there is no separate worker Dockerfile. Rationale: TD-11 decides one image shared by API, worker and tests (validation issue IC-3).
+- 2026-12-22 — `ffprobe` is run as `ffprobe -v error -print_format json -show_format -show_streams <presigned URL>` with `-rw_timeout 30000000`; duration comes from `format.duration`, container from `format.format_name` and `format.tags.major_brand`, size and bit rate from `format`, and codec, width, height and frame rate from the first video stream. The thumbnail is one JPEG, 1280 px wide at most (`scale='min(1280,iw)':-2`, `-q:v 3`, `-frames:v 1`), taken with `-ss` before `-i` at `t = min(max(duration * 0.10, 1), max(duration - 0.5, 0))` seconds, written to a temporary file, uploaded to `videos/{publicId}/thumb.jpg` and deleted. The worker is a second Nest entrypoint (`src/worker/`) started with its own command. Source: spike `ffmpeg_presigned_spike.py`, 120 MB MP4; behavior on multi-gigabyte files was not measured. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-06
 
@@ -154,6 +163,7 @@ _(current-phase TDs only)_
 
 **Revisions:**
 - 2026-12-22 — The `public_id` is the only video identifier exposed outside the backend: it appears in every API path (wherever TD-02 writes `/videos/:id/...` for the owner endpoints, read `/videos/:publicId/...`, the same parameter that TD-08 uses for stream and download) and in the storage keys (`videos/{publicId}/...`). The UUID primary key stays internal: foreign keys, and the BullMQ `jobId` (the "video id" of TD-04 is this UUID). Rationale: user decision (AMB-5): one identifier outward and no mapping layer.
+- 2026-12-22 — The `public_id` has 11 characters from a 64-symbol URL-safe alphabet (66 bits), is generated from a cryptographically secure random source, lives in a column with a unique index, and creation retries with a new value when the insert violates that index (the retry pattern of `nestjs-project/src/channels/channels.service.ts`). Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-08
 
@@ -163,6 +173,7 @@ _(current-phase TDs only)_
 **Revisions:**
 - 2026-12-22 — The stream and download endpoints are `@Public()` and answer only for videos in `ready`; a video in any other status, and an unknown id, answers 404 so that existence is not leaked; the owner reads the status of their own videos in every state through a separate authenticated endpoint. Rationale: user decision (AMB-4); anonymous viewing matches `docs/project-plan.md` section 1 (anyone can watch videos without an account).
 - 2026-12-22 — The authenticated owner endpoint that returns a video's status and details also returns `thumbnailUrl`: a presigned GET URL of the `thumb.jpg` object, valid for the stream URL lifetime, once the video is `ready`, and `null` before that; the public stream and download endpoints do not return the thumbnail in this phase, and public listings with thumbnails belong to Phases 04 and 07. Rationale: user decision (AMB-6): the delivery must show that the thumbnail was generated and stored, without building listings.
+- 2026-12-22 — Public endpoints: `GET /videos/:publicId/stream` returns `{ url, expiresAt }` for a presigned GET of the source object, and `GET /videos/:publicId/download` returns `{ url, expiresAt }` for a presigned GET signed with `ResponseContentDisposition` set to `attachment` and the file name. The owner's status and details endpoint is `GET /videos/:publicId`. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-09
 
@@ -171,6 +182,8 @@ _(current-phase TDs only)_
 
 **Revisions:**
 - 2026-12-22 — The stuck-`processing` rule is: the sweep re-enqueues a video in `processing` that has no job in the waiting, active or delayed states, and a retained completed or failed job with the same id is removed first (revision on TD-04). Rationale: the original wording ("job not found in the queue in any state") contradicted the next sentence, which removes a retained failed job (validation issue IC-5).
+- 2026-12-22 — Rate limiting: the global limit of 10 requests per minute (`ThrottlerModule.forRoot([{ ttl: 60000, limit: 10 }])` in `nestjs-project/src/auth/auth.module.ts`, applied to every route by the global `ThrottlerGuard`) is skipped with `@SkipThrottle()` on the owner upload endpoints (part URL, upload status and complete), which still require the owner's JWT; the public stream and download endpoints get their own limit of 120 requests per minute per client IP, overridable by environment. Rationale: a 10 GB upload asks for 150 part URLs, which the global limit would stretch to about 15 minutes, and a player that renews its URL would be blocked (validation issue AMB-7).
+- 2026-12-22 — Values (each one an environment key, see TD-10): `VIDEO_MAX_SIZE_BYTES` 10000000000; `VIDEO_PART_SIZE_BYTES` 67108864 (64 MiB, 150 parts at the limit); `VIDEO_PART_URL_TTL_SECONDS` 900; `VIDEO_STREAM_URL_TTL_SECONDS` 3600; `VIDEO_DOWNLOAD_URL_TTL_SECONDS` 900; `VIDEO_DRAFT_EXPIRY_HOURS` 24; `VIDEO_RECONCILE_INTERVAL_SECONDS` 300; `VIDEO_PROCESSING_ATTEMPTS` 3; `VIDEO_PROCESSING_BACKOFF_MS` 30000 (exponential, `2 ^ (attempts - 1) * delay`); `VIDEO_WORKER_CONCURRENCY` 1; and, for the 120 requests per minute per IP limit of the public endpoints, `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE` 120 (a key added with this revision, not listed in TD-10). Job retention is `removeOnComplete: true` and `removeOnFail: { count: 1000 }`. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-10
 
@@ -179,11 +192,15 @@ _(current-phase TDs only)_
 
 **Revisions:**
 - 2026-12-22 — In local development the application uses the storage server's root credentials (one pair in `STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY`); the earlier claim that the application never has administration rights was removed from the text of this TD. The benefit of the `storage-init` service is an idempotent bootstrap visible in the Compose graph, not privilege reduction; production uses its own IAM credentials, and a restricted storage user created by `storage-init` was not tried in this research. Rationale: user decision (IC-4).
+- 2026-12-22 — Canonical environment keys (the Joi schema, `compose.yaml` and `.env.example` must carry the same set): `STORAGE_ENDPOINT`, `STORAGE_PUBLIC_ENDPOINT`, `STORAGE_REGION` (`us-east-1`), `STORAGE_BUCKET` (`videos`), `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY`, `STORAGE_CORS_ORIGIN`, `REDIS_HOST`, `REDIS_PORT`, `VIDEO_MAX_SIZE_BYTES`, `VIDEO_PART_SIZE_BYTES`, `VIDEO_PART_URL_TTL_SECONDS`, `VIDEO_STREAM_URL_TTL_SECONDS`, `VIDEO_DOWNLOAD_URL_TTL_SECONDS`, `VIDEO_DRAFT_EXPIRY_HOURS`, `VIDEO_RECONCILE_INTERVAL_SECONDS`, `VIDEO_PROCESSING_ATTEMPTS`, `VIDEO_PROCESSING_BACKOFF_MS`, `VIDEO_WORKER_CONCURRENCY`, plus `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE` (added by the TD-09 revision). The `storage-init` service runs `mcli alias set`, `mcli mb --ignore-existing`, `mcli cors set <alias>/<bucket> -` and `mcli cors get`, uses the default (non-distroless) image tag because the script needs `sh`, and API and worker declare `depends_on` it with `condition: service_completed_successfully`. Shell scripts mounted into containers need LF line endings (`.gitattributes`). Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ### phase-03-videos/TD-11
 
 **Recommendation:** FFmpeg in the dev image, shared by API, worker and tests; fixtures generated at setup — it is the only option that keeps a single test entry point while using the real infrastructure; the image size cost is accepted.
 **Libraries:** —
+
+**Revisions:**
+- 2026-12-22 — Layers per artifact: entity `Video` integration; `StorageService` integration against the real storage server; queue producer and processor integration with real Redis, real storage and real `ffprobe`; services with branching (the status machine) unit for the branches plus integration for the database contract; controllers and DTOs e2e only; module compilation unit test. Fixtures are generated with FFmpeg's `lavfi` sources at test setup: a valid MP4, a valid MOV, and a file that is not a video. Tests run in the `nestjs-api` container with `npm test` and `npm run test:e2e`. Rationale: the specifics below were already decided in the options and notes of this document, which `plan-build` does not read; only the Recommendation and the Revisions reach the plan.
 
 ## Inherited Decisions Detail
 

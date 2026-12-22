@@ -3,25 +3,25 @@ libs:
   "@aws-sdk/client-s3":
     version: "3.1195.0"
     source: "https://unpkg.com/@aws-sdk/client-s3@3.1195.0/dist-types/commands/ (published type definitions); https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html"
-    fetched_at: "2026-12-22T11:43:04-03:00"
+    fetched_at: "2026-12-22T11:48:11-03:00"
   "@aws-sdk/s3-request-presigner":
     version: "3.1195.0"
     source: "https://docs.aws.amazon.com/AWSJavaScriptSDK/v3/latest/Package/-aws-sdk-s3-request-presigner/; https://unpkg.com/@aws-sdk/s3-request-presigner@3.1195.0/dist-types/getSignedUrl.d.ts"
-    fetched_at: "2026-12-22T11:43:04-03:00"
+    fetched_at: "2026-12-22T11:48:11-03:00"
   bullmq:
     version: "6.9.0"
     source: "https://docs.bullmq.io/ (guide/retrying-failing-jobs, patterns/stop-retrying-jobs, guide/queues/auto-removal-of-jobs, guide/workers/stalled-jobs, guide/going-to-production, guide/postgresql)"
-    fetched_at: "2026-12-22T11:43:04-03:00"
+    fetched_at: "2026-12-22T11:48:11-03:00"
   "@nestjs/bullmq":
     version: "11.0.5"
     source: "https://docs.bullmq.io/guide/nestjs; https://docs.bullmq.io/guide/nestjs/producers"
-    fetched_at: "2026-12-22T11:43:04-03:00"
+    fetched_at: "2026-12-22T11:48:11-03:00"
   ioredis:
     version: "6.2.0"
     source: "https://docs.bullmq.io/guide/connections; https://registry.npmjs.org/ioredis/latest"
-    fetched_at: "2026-12-22T11:43:04-03:00"
+    fetched_at: "2026-12-22T11:48:11-03:00"
 sources_mtime:
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:43:04-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:48:11-03:00"
 ---
 
 # phase-03-videos — Library References

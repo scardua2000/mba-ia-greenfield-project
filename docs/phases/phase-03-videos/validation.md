@@ -4,8 +4,8 @@ name: phase-03-videos
 status: clean
 issue_count: 0
 sources_mtime:
-  docs/phases/phase-03-videos/context.md: "2026-12-22T11:43:04-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:43:04-03:00"
+  docs/phases/phase-03-videos/context.md: "2026-12-22T11:48:11-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:48:11-03:00"
 issues:
   - id: IC-1
     status: resolved
@@ -51,6 +51,10 @@ issues:
     status: resolved
     summary: "How the client obtains the generated thumbnail is unspecified"
     resolved_by: phase-03-videos/TD-08
+  - id: AMB-7
+    status: resolved
+    summary: "Global 10/min rate limit would block the 150-call upload and public stream"
+    resolved_by: phase-03-videos/TD-09
   - id: MD-1
     status: resolved
     summary: "Policy values not fixed: part size, URL TTLs, draft expiry, retries"
@@ -110,6 +114,7 @@ _None._ `## UI Inventory` is absent (no UI scope), so Check 7 does not apply. Ch
 - **AMB-4** _(resolved_by phase-03-videos/TD-08)_ — Who may stream, download and read video status is undefined. Revision on TD-08: public for ready videos, 404 otherwise, owner reads status through an authenticated endpoint.
 - **AMB-5** _(resolved_by phase-03-videos/TD-07)_ — Video identifier in API paths, storage keys and jobId is unspecified. Found on the second validation run. Revision on TD-07: `public_id` everywhere outward; the UUID primary key stays internal and is the jobId.
 - **AMB-6** _(resolved_by phase-03-videos/TD-08)_ — How the client obtains the generated thumbnail is unspecified. Found on the second validation run. Revision on TD-08: `thumbnailUrl` (presigned) in the owner detail endpoint once ready, null before.
+- **AMB-7** _(resolved_by phase-03-videos/TD-09)_ — Global 10/min rate limit would block the 150-call upload and public stream. Found while building the plan (plan-build A1). Revision on TD-09: @SkipThrottle on owner upload endpoints, own limit of 120/min per IP on public stream and download.
 - **MD-1** _(resolved_by phase-03-videos/TD-09)_ — Policy values not fixed: part size, URL TTLs, draft expiry, retries. New TD-09.
 - **MD-2** _(resolved_by phase-03-videos/TD-10)_ — Bucket and CORS bootstrap mechanism is not decided. New TD-10.
 - **MD-3** _(resolved_by phase-03-videos/TD-11)_ — Test layers for queue/worker/FFmpeg and where they run are undecided. New TD-11.
