@@ -350,7 +350,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 
 **Technical actions:**
 
-1. Register the queue — edit `src/app.module.ts` to import `BullModule.forRootAsync` with `inject: [queueConfig.KEY]` and a connection of `{ host, port }` from the `queue` namespace, and add `BullModule.registerQueue({ name: 'video-processing' })` to `VideosModule`, as in `library-refs.md → @nestjs/bullmq`; that page shows only the synchronous `forRoot`, so confirm the async form against the installed `@nestjs/bullmq` 11.0.5 types. Create `src/videos/video-queue.service.ts` — `VideoQueueService` with `@InjectQueue('video-processing')` and three methods: `enqueue(videoId)` calls `queue.add('process-video', { videoId }, { jobId: videoId, attempts: VIDEO_PROCESSING_ATTEMPTS, backoff: { type: 'exponential', delay: VIDEO_PROCESSING_BACKOFF_MS }, removeOnComplete: true, removeOnFail: { count: 1000 } })`; `hasLiveJob(videoId)` is true when the job exists in the waiting, active or delayed state; `removeFinishedJob(videoId)` removes the job when it is completed or failed, because a retained job with the same id makes `add` a no-op (per `phase-03-videos/TD-04`, `phase-03-videos/TD-09`)
+1. Register the queue — edit `src/app.module.ts` to import `BullModule.forRootAsync` with `inject: [queueConfig.KEY]` and a connection of `{ host, port }` from the `queue` namespace, and add `BullModule.registerQueue({ name: 'video-processing' })` to `VideosModule`, as in `library-refs.md → @nestjs/bullmq`; that page shows only the synchronous `forRoot`, but `forRootAsync(asyncBullConfig: SharedBullAsyncConfiguration)` exists in the published type definitions of `@nestjs/bullmq` 11.0.5. Create `src/videos/video-queue.service.ts` — `VideoQueueService` with `@InjectQueue('video-processing')` and three methods: `enqueue(videoId)` calls `queue.add('process-video', { videoId }, { jobId: videoId, attempts: VIDEO_PROCESSING_ATTEMPTS, backoff: { type: 'exponential', delay: VIDEO_PROCESSING_BACKOFF_MS }, removeOnComplete: true, removeOnFail: { count: 1000 } })`; `hasLiveJob(videoId)` is true when the job exists in the waiting, active or delayed state; `removeFinishedJob(videoId)` removes the job when it is completed or failed, because a retained job with the same id makes `add` a no-op (per `phase-03-videos/TD-04`, `phase-03-videos/TD-09`)
 2. Create `src/videos/dto/complete-upload.dto.ts` — `CompleteUploadDto` with `parts`: `@IsArray() @ArrayMinSize(1) @ArrayMaxSize(10000) @ValidateNested({ each: true }) @Type(() => UploadPartDto)`, and `UploadPartDto` with `partNumber` (`@IsInt() @Min(1)`) and `eTag` (`@IsString() @IsNotEmpty()`), as in `### API Contracts → Validation Rules` (per `phase-03-videos/TD-02`)
 3. Create `src/videos/video-status.service.ts` — `VideoStatusService`, the only place that changes `status` (per `phase-03-videos/TD-06`): `startProcessing(videoId)` runs `UPDATE videos SET status = 'processing' WHERE id = :id AND status = 'draft'` and returns `true` only when exactly one row changed; `markReady(videoId, result)` and `markError(videoId, reason, from)` run guarded updates the same way (`processing → ready`; `processing → error` or `draft → error`), and an exported `isTransitionAllowed(from, to)` encodes the transition table of `### Data Model → Video`, rejecting every other pair. The worker (SI-03.12) and the sweep (SI-03.13) reuse it
 4. Edit `src/videos/videos.service.ts` — add `completeUpload(publicId, userId, parts)` in this order: (a) `getOwnedVideoOrFail`; a video already `processing` or `ready` returns `{ publicId, status, accepted: false }` with no side effect; any other status except `draft`, or a null `upload_id`, throws `VideoUploadNotActiveException`; (b) read `storage.listParts` and compare it with the submitted parts (same count as `totalParts`, same numbers, equal `eTag` ignoring surrounding quotes), throwing `InvalidUploadPartsException` with no state change; (c) `startProcessing`, and when it returns `false` (a concurrent request won) reload and answer as in (a); (d) `storage.completeMultipartUpload`, and on failure `markError(..., 'upload_complete_failed', ['processing'])` and rethrow; (e) `storage.getObjectSize` must equal `declared_size_bytes`, otherwise `markError(..., 'upload_size_mismatch', ['processing'])` and `UploadSizeMismatchException`; (f) clear `upload_id`, call `queue.enqueue(video.id)` and return `{ publicId, status: 'processing', accepted: true }`. When `enqueue` fails the video stays `processing` and the sweep (SI-03.13) re-enqueues it (per `phase-03-videos/TD-02`, `phase-03-videos/TD-06`)
@@ -381,6 +381,109 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 - An empty `parts` array returns `400` `VALIDATION_ERROR` and a request without a token returns `401`
 - After `removeFinishedJob` on a retained completed job, `enqueue` adds the job again
 - Twelve calls inside one minute are not answered with `429` (the route skips the global limit)
+
+---
+
+### SI-03.11 — Media Service: ffprobe, Container Validation and Thumbnail
+
+**Description:** Give the worker a service that reads a video through a URL, extracts duration and metadata with `ffprobe`, checks that the container is a MOV or MP4 consistent with the declared content type, and produces one JPEG thumbnail, running FFmpeg only as a child process with an argument array.
+
+**Technical actions:**
+
+1. Create `src/media/process.util.ts` — `runProcess(command, args, { timeoutMs })` built on `execFile` with an argument array and no shell, a bounded output buffer, and a kill on timeout; the timeout is a code constant of 10 minutes per process (plan-level value: TD-05 sets none, and the research read 36 MB in 0.55 s from a local server) (per `phase-03-videos/TD-05`)
+2. Create `src/media/media.service.ts` — `MediaService.probe(source)` runs `ffprobe -v error -print_format json -show_format -show_streams` with `-rw_timeout 30000000` before the input, which may be a presigned URL or a local path, and returns `{ durationSeconds, formatName, majorBrand, sizeBytes, bitRate, video: { codec, width, height, frameRate } | null, metadata }` where `durationSeconds` comes from `format.duration`, `majorBrand` from `format.tags.major_brand`, the video fields from the first video stream and `metadata` holds the remaining fields (container name, `major_brand`, bit rate, frame rate, size, audio stream data) for the JSONB column; an `ffprobe` failure or unparseable output raises `UnsupportedMediaError('unsupported_media')` (per `phase-03-videos/TD-05`)
+3. Create `src/media/media.validation.ts` — `validateContainer(probe, contentType)` throws `UnsupportedMediaError` with reason `unsupported_media` when `formatName` is outside the `mov,mp4,m4a,3gp,3g2,mj2` family, `no_video_stream` when `probe.video` is `null`, and `content_type_mismatch` when `video/quicktime` is declared and `majorBrand` is not `qt  `, or `video/mp4` is declared and `majorBrand` is `qt  `. Only the two brands measured in the research (`isom` for MP4, `qt  ` for MOV) back this rule, so the explicit list of accepted MP4 brands is deferred until real camera and phone files are tested (open point 1 of `phase-03-videos/TD-05`). Also export `thumbnailInstant(durationSeconds)` returning `min(max(duration * 0.10, 1), max(duration - 0.5, 0))`. Define `UnsupportedMediaError` (with a `reason` of `unsupported_media`, `no_video_stream` or `content_type_mismatch`) in `src/media/media.errors.ts`
+4. In `MediaService`, add `extractThumbnail(source, durationSeconds, outputPath)` running `ffmpeg -y -v error -rw_timeout 30000000 -ss {thumbnailInstant} -i {source} -frames:v 1 -vf "scale='min(1280,iw)':-2" -q:v 3 {outputPath}` (the `-ss` before `-i`, as measured), and failing when the output file is missing or empty. Create `src/media/media.module.ts` providing and exporting `MediaService`
+5. Create `src/test/media-fixtures.ts` — helpers that generate, with FFmpeg's `lavfi` sources, a valid MP4, a valid MOV, an audio-only file and a text file renamed `.mp4` in a temporary directory, so no binary lives in Git (per `phase-03-videos/TD-11`)
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `MediaService` | Integration with the real `ffprobe` and `ffmpeg`: probe of the generated MP4 and MOV, probe through a presigned URL served by the real storage, the thumbnail of a short and of a longer clip, a path containing spaces and `&` | `src/media/media.service.integration-spec.ts` |
+| `validateContainer`, `thumbnailInstant` | Unit: every accepted and rejected combination of container, brand and content type, and the thumbnail instant at the boundaries | `src/media/media.validation.spec.ts` |
+| `runProcess` | Unit: a process that exceeds the timeout is killed and rejects, and arguments are passed without shell interpretation | `src/media/process.util.spec.ts` |
+
+**Dependencies:** SI-03.1 — `ffmpeg` and `ffprobe` exist in the image; SI-03.5 — the storage service issues the presigned URL used by the URL-reading test
+
+**Acceptance criteria:**
+
+- `probe` of a generated 2-second MP4 returns `durationSeconds` close to 2, `formatName` `mov,mp4,m4a,3gp,3g2,mj2`, `majorBrand` `isom`, a video codec `h264` and the generated width and height; for the generated MOV `majorBrand` is `qt  `
+- `probe` of the same file through a presigned URL of the real storage returns the same duration and codec
+- `validateContainer` accepts the MP4 declared `video/mp4` and the MOV declared `video/quicktime`, and rejects the MOV declared `video/mp4` with `content_type_mismatch`
+- `probe` of a text file named `.mp4` raises `unsupported_media`, and an audio-only file is rejected with `no_video_stream`
+- `thumbnailInstant(60)` is `6`, `thumbnailInstant(5)` is `1`, `thumbnailInstant(1.2)` is `0.7` and `thumbnailInstant(0.5)` is `0`
+- `extractThumbnail` writes a non-empty JPEG no wider than 1280 px for both the short clip and a clip longer than 10 seconds
+- A source path containing spaces and an `&` is read correctly, because no shell interprets the arguments
+- A child process that exceeds its timeout is killed and `runProcess` rejects
+
+---
+
+### SI-03.12 — Worker Entrypoint, Compose Service and Video Processor
+
+**Description:** Run the processing as a separate process: a second Nest entrypoint that consumes the `video-processing` queue, probes and validates each video, generates the thumbnail, and moves the video to `ready` or `error`, started by its own Compose service.
+
+**Technical actions:**
+
+1. Extract the options of `ConfigModule.forRoot` (the `load` array, `validationSchema` and `validationOptions`) into `src/config/config-module.options.ts` and the `TypeOrmModule.forRootAsync` options into `src/database/typeorm-async.options.ts`, and make `AppModule` use both, so the worker does not duplicate the database configuration (the Phase 01 convention that connection parameters live in one place; behavior of the API does not change)
+2. Create `src/worker/worker.module.ts` — imports the two shared options, `BullModule.forRootAsync` with the `queue` namespace, `StorageModule`, `MediaModule` and `VideosModule`; edit `src/videos/videos.module.ts` to export `VideoStatusService` and `VideoQueueService`. Create `src/worker/main.ts` — `NestFactory.createApplicationContext(WorkerModule)` with `enableShutdownHooks()`, opening no HTTP port. Add the scripts `start:worker` (`nest start --entryFile worker/main`) and `start:worker:dev` (the same with `--watch`) to `package.json`; `nest start` supports `--entryFile` (checked with `nest start --help`) (per `phase-03-videos/TD-05`)
+3. Create `src/worker/video.processor.ts` — `VideoProcessor extends WorkerHost` with `@Processor('video-processing')`; in `onModuleInit` set `this.worker.concurrency` to `VIDEO_WORKER_CONCURRENCY` (the `Worker.concurrency` setter exists in `bullmq` 6.9.0 and the value is only known at runtime). `process(job)`: load the video by `job.data.videoId` and return without any change when it is missing or not `processing` (idempotent redelivery); sign the source with `storage.presignGetInternal(storage_key, VIDEO_STREAM_URL_TTL_SECONDS)`; `media.probe`; `validateContainer`; write the thumbnail with `media.extractThumbnail` into a temporary file, upload it with `storage.putObject(thumbnailKey(publicId), …)` and delete the file in a `finally`; then `markReady` with `duration_seconds`, `width`, `height`, `video_codec`, `metadata` and `thumbnail_key` (per `phase-03-videos/TD-04`, `phase-03-videos/TD-05`, `phase-03-videos/TD-06`)
+4. In `VideoProcessor`, handle failures: an `UnsupportedMediaError` calls `markError(video.id, error.reason, ['processing'])` and throws `UnrecoverableError` so the job ends after one attempt; any other error is rethrown so BullMQ retries it; and an `@OnWorkerEvent('failed')` handler calls `markError(videoId, 'processing_failed', ['processing'])` when `job.attemptsMade` has reached `job.opts.attempts`. `markError` is guarded, so a video already in `error` is untouched (per `phase-03-videos/TD-06`, `phase-03-videos/TD-09`)
+5. Edit `nestjs-project/compose.yaml` — add the `video-worker` service: the same build as `nestjs-api` (`Dockerfile.dev`), the project directory mounted, `command: npm run start:worker:dev`, and `depends_on` `db` and `redis` (`service_healthy`) and `storage-init` (`service_completed_successfully`) (per `phase-03-videos/TD-04`, `phase-03-videos/TD-10`)
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideoProcessor` | Integration with the real database, Redis, storage and FFmpeg: a valid MP4 becomes `ready` with its metadata and a thumbnail in storage, an MP4 container declared as MOV and the reverse become `content_type_mismatch`, a text file becomes `unsupported_media`, an audio-only file becomes `no_video_stream`, a deleted source is retried and ends as `processing_failed`, a job for a video that is not `processing` changes nothing | `src/worker/video.processor.integration-spec.ts` |
+| `WorkerModule` | Unit: module compiles | `src/worker/worker.module.spec.ts` |
+
+For the retry case the test sets a short backoff and two attempts through the environment keys of `videosConfig`, so it does not wait 30 seconds.
+
+**Dependencies:** SI-03.10 — the queue, the producer and `VideoStatusService` exist; SI-03.11 — the media service exists
+
+**Acceptance criteria:**
+
+- `docker compose up -d` starts `video-worker` and it stays running, logging that it consumes `video-processing`, and it opens no HTTP port
+- A `processing` video whose source in storage is a valid MP4 becomes `ready` with `duration_seconds`, `width`, `height`, `video_codec`, `metadata` and `thumbnail_key` filled, and the thumbnail object exists in storage as a JPEG no wider than 1280 px
+- A valid MOV declared `video/quicktime` becomes `ready`; a MOV declared `video/mp4` ends `error` with `failure_reason` `content_type_mismatch`
+- A text file stored as the source ends `error` with `unsupported_media`, and an audio-only file ends `error` with `no_video_stream`; both jobs end in the failed set after one attempt
+- When the source object is missing, the job is retried `VIDEO_PROCESSING_ATTEMPTS` times and the video ends `error` with `processing_failed`
+- A job for a video that is already `ready` leaves the row untouched
+- The worker's concurrency equals `VIDEO_WORKER_CONCURRENCY`
+- After the options extraction, the API still boots and `npm test` and `npm run test:e2e` pass
+
+---
+
+### SI-03.13 — Reconciliation Sweep
+
+**Description:** Recover from the two failures the design accepts: a draft whose upload never completed, and a video left in `processing` with no job in the queue, running on a timer inside the worker so no scheduler dependency is added.
+
+**Technical actions:**
+
+1. Create `src/worker/reconciliation.service.ts` — `ReconciliationService` that starts a `setInterval` every `VIDEO_RECONCILE_INTERVAL_SECONDS` in `onModuleInit` and clears it in `onModuleDestroy`, exposes `runOnce()` so tests call it directly, and skips a run while the previous one is still executing (plan-level choice: an in-process timer; several workers running it at once is harmless because every transition is guarded and a duplicate enqueue with the same `jobId` is a no-op while the job waits) (per `phase-03-videos/TD-06`, `phase-03-videos/TD-09`)
+2. In `ReconciliationService`, implement `expireDrafts()`: select `draft` videos with `created_at` older than `VIDEO_DRAFT_EXPIRY_HOURS` in bounded batches (served by the index on `(status, created_at)`); for each one call `storage.abortMultipartUpload` when `upload_id` is set (ignoring an upload that no longer exists) and then `markError(id, 'upload_expired', ['draft'])` (per `phase-03-videos/TD-06`, `phase-03-videos/TD-09`)
+3. In `ReconciliationService`, implement `requeueStuckProcessing()`: select `processing` videos in bounded batches; for each one with no live job (`queue.hasLiveJob` is false) call `queue.removeFinishedJob(id)` and then `queue.enqueue(id)`, with no age threshold because a duplicate enqueue is harmless (per `phase-03-videos/TD-04`, `phase-03-videos/TD-09`)
+4. Add `ReconciliationService` to the providers of `WorkerModule` and log one summary line per run (counts of expired drafts and re-enqueued videos) with the Nest `Logger`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `ReconciliationService` | Integration with the real database, Redis and storage: expiry of an old draft with an open multipart upload, a recent draft left alone, a `processing` video without a job re-enqueued, a retained failed job removed before re-enqueueing, a live job left alone; row ages are moved with an `UPDATE` instead of waiting | `src/worker/reconciliation.service.integration-spec.ts` |
+| Timer and overlap guard | Unit with fake timers: the timer starts and stops with the module, and a run is skipped while another is executing | `src/worker/reconciliation.service.spec.ts` |
+
+**Dependencies:** SI-03.12 — the worker module, the queue service and `VideoStatusService` are wired in the worker
+
+**Acceptance criteria:**
+
+- A `draft` older than `VIDEO_DRAFT_EXPIRY_HOURS` with an open multipart upload ends `error` with `failure_reason` `upload_expired`, and the upload no longer appears in `ListMultipartUploads` (queried with the object key as `Prefix`)
+- A `draft` younger than the limit is untouched
+- A `processing` video with no job is enqueued with `jobId` equal to its UUID and is then processed by the worker
+- A `processing` video whose previous job is retained as failed has that job removed and a new one added
+- A `processing` video with a job that is waiting or active gets no second job
+- Two overlapping `runOnce()` calls execute the work once
+- The interval is cleared when the module is destroyed, so Jest does not hang on an open handle
 
 ---
 
