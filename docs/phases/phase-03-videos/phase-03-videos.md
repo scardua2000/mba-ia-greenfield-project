@@ -19,7 +19,53 @@ Deliver direct-to-storage upload of videos up to 10 GB with automatic draft pre-
 
 ## Step Implementations
 
-<!-- SIs will be written in Phase B -->
+### SI-03.1 — Install a Pinned FFmpeg in the Dev Image and Normalize Line Endings
+
+**Description:** Give the shared dev image the `ffmpeg` and `ffprobe` binaries that the worker and the media tests need, and make Git keep shell scripts with LF line endings so that a script mounted into a Linux container does not break on a Windows checkout.
+
+**Technical actions:**
+
+1. Edit `nestjs-project/Dockerfile.dev` — extend the existing `apt install` line with `ffmpeg=7:5.1.9-0+deb12u1`, the Debian 12 package version available in the `node:25.6.0-slim` image (verified with `apt-cache policy ffmpeg`; FFmpeg 5.1.9 is the version the research measured). A Debian security update replaces this revision and then breaks the build, so bump the pin deliberately (per `phase-03-videos/TD-05`, `phase-03-videos/TD-11`)
+2. Create `.gitattributes` at the repository root with `*.sh text eol=lf`, so shell scripts keep LF even with `core.autocrlf=true` (per `phase-03-videos/TD-10`)
+3. Rebuild the image (`docker compose build nestjs-api`) and confirm both binaries run inside the container; Compose commands run in the developer's terminal
+
+**Tests:** _(empty — Infra)_
+
+**Dependencies:** none
+
+**Acceptance criteria:**
+
+- `docker compose exec nestjs-api ffmpeg -version` prints a first line containing `5.1.9`
+- `docker compose exec nestjs-api ffprobe -version` exits with code 0
+- `git ls-files --eol` for a committed `.sh` file shows `attr/text eol=lf` and a working-tree line ending of `w/lf`
+- `npm test` still passes inside `nestjs-api` after the image change (the existing suite is unaffected)
+
+---
+
+### SI-03.2 — Add Redis, the Storage Server and the Bucket Bootstrap to Docker Compose
+
+**Description:** Bring the real queue backend and the real object storage into the Compose stack, and create the bucket and its CORS rule with an idempotent one-shot service, so that queue, storage and bootstrap exist as services before any application code uses them. The `video-worker` service is added later, in SI-03.10, because it needs the worker entrypoint that does not exist yet.
+
+**Technical actions:**
+
+1. Edit `nestjs-project/compose.yaml` — add the `redis` service: image `redis:7-alpine`, command `redis-server --maxmemory-policy noeviction --appendonly yes`, a named volume `redis-data` on `/data`, a `redis-cli ping` healthcheck and no published port (per `phase-03-videos/TD-04`, `phase-03-videos/TD-10`)
+2. Edit `nestjs-project/compose.yaml` — add the `storage` service: image `pgsty/silo:RELEASE.2026-12-16T00-00-00Z` (never `latest`), command `server /data`, environment `MINIO_ROOT_USER: ${STORAGE_ACCESS_KEY}` and `MINIO_ROOT_PASSWORD: ${STORAGE_SECRET_KEY}`, published port `9000:9000` (the browser reaches storage through it), a named volume `storage-data` on `/data`, and a healthcheck `curl -f http://localhost:9000/minio/health/live` (the path answered 200 on this image and `curl` exists in it) (per `phase-03-videos/TD-01`, `phase-03-videos/TD-03`)
+3. Create `nestjs-project/docker/storage-init.sh` with LF endings — run `mcli alias set local "$STORAGE_ENDPOINT" "$STORAGE_ACCESS_KEY" "$STORAGE_SECRET_KEY"`, `mcli mb --ignore-existing local/"$STORAGE_BUCKET"`, `mcli cors set local/"$STORAGE_BUCKET" -` with an XML rule that allows the origin `$STORAGE_CORS_ORIGIN`, the methods `PUT`, `GET`, `HEAD`, all headers, and exposes `ETag`, then `mcli cors get local/"$STORAGE_BUCKET"`; the script exits non-zero on any failure (`set -e`). Based on the sequence verified in the research (`docs/decisions/evidence/phase-03-videos/bucket_bootstrap.sh`), which ran twice with exit code 0 inside the storage container (per `phase-03-videos/TD-10`)
+4. Edit `nestjs-project/compose.yaml` — add the `storage-init` service: the same image as `storage` (the default tag, not a `-distroless` one, because the script needs `sh`), `entrypoint: ["sh", "/storage-init.sh"]`, the script mounted read-only, the five `STORAGE_*` variables passed through, `restart: "no"`, and `depends_on: storage: condition: service_healthy`. Add to `nestjs-api` a `depends_on` on `redis` (`service_healthy`) and on `storage-init` (`service_completed_successfully`), and the top-level `volumes` for `redis-data` and `storage-data`. Running the script from a separate container (alias pointing to `http://storage:9000`) instead of inside the storage container was not tried in the research and is verified by this SI
+5. Edit `nestjs-project/.env.example` — add the keys that Compose substitutes: `STORAGE_ENDPOINT` (`http://storage:9000`), `STORAGE_ACCESS_KEY` and `STORAGE_SECRET_KEY` (`streamtube`, the root credentials of the local storage server; the secret has more than 8 characters), `STORAGE_BUCKET` (`videos`), and `STORAGE_CORS_ORIGIN` (`http://localhost:3001`, the published port of `next-frontend/compose.yaml`). SI-03.3 adds the remaining keys and the validation schema (per `phase-03-videos/TD-10`)
+
+**Tests:** _(empty — Infra)_
+
+**Dependencies:** SI-03.1 — the image rebuilt there is the one `nestjs-api` runs when this stack starts, and `.gitattributes` keeps `storage-init.sh` with LF endings
+
+**Acceptance criteria:**
+
+- `docker compose up -d` starts `redis`, `storage`, `storage-init`, `db`, `mailpit` and `nestjs-api`; `docker compose ps -a` shows `redis` and `storage` as healthy and `storage-init` exited with code 0
+- `docker compose exec redis redis-cli config get maxmemory-policy` returns `noeviction` and `config get appendonly` returns `yes`
+- `curl -s -o /dev/null -w "%{http_code}" http://localhost:9000/minio/health/live` run on the host returns `200`
+- `docker compose exec storage mcli ls local` lists the bucket named in `STORAGE_BUCKET`, and `docker compose exec storage mcli cors get local/videos` shows the rule with the origin from `STORAGE_CORS_ORIGIN`, the methods `PUT`, `GET`, `HEAD` and `ExposeHeader` `ETag`
+- Running `docker compose run --rm storage-init` a second time exits with code 0 and leaves the same bucket and CORS rule
+- `docker compose up -d` after deleting `redis-data` and `storage-data` (`docker compose down -v`) recreates the bucket and CORS rule without manual steps
 
 ---
 
