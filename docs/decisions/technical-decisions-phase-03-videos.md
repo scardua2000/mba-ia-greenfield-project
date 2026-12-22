@@ -11,7 +11,7 @@ scope_description: "Backend side of Phase 03 (upload and video processing): obje
 _Subprojects in scope:_
 
 - `nestjs-project/` — backend that owns the videos module, the storage and queue integrations, the migration for videos and the video worker.
-- `next-frontend/` — no open decision in this document. The project-plan scopes the Phase 03 UI out of this delivery (the challenge is backend-only), and the browser-side upload client is not built here. The contract it will consume (upload handshake, presigned URL behavior, CORS) is decided in TD-02 and TD-03 so a later phase does not have to reopen it.
+- `next-frontend/` — no open decision in this document. None of the nine Phase 03 capabilities in `docs/project-plan.md` is a screen (the video player, download button and other UI belong to Phase 05 in that plan), and the challenge statement for this delivery is backend-only, so the browser-side upload client is not built here. The contract it will consume (upload handshake, presigned URL behavior, CORS) is decided in TD-02 and TD-03 so a later phase does not have to reopen it.
 
 > **Inherited decisions (not reopened here):**
 >
