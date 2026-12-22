@@ -44,7 +44,7 @@ Deliver direct-to-storage upload of videos up to 10 GB with automatic draft pre-
 
 ### SI-03.2 — Add Redis, the Storage Server and the Bucket Bootstrap to Docker Compose
 
-**Description:** Bring the real queue backend and the real object storage into the Compose stack, and create the bucket and its CORS rule with an idempotent one-shot service, so that queue, storage and bootstrap exist as services before any application code uses them. The `video-worker` service is added later, in SI-03.10, because it needs the worker entrypoint that does not exist yet.
+**Description:** Bring the real queue backend and the real object storage into the Compose stack, and create the bucket and its CORS rule with an idempotent one-shot service, so that queue, storage and bootstrap exist as services before any application code uses them. The `video-worker` service is added later, in SI-03.12, because it needs the worker entrypoint that does not exist yet.
 
 **Technical actions:**
 
@@ -232,6 +232,158 @@ Inside the container the public endpoint (`localhost:9000`) is not reachable, so
 
 ---
 
+### SI-03.7 — Endpoint POST /videos
+
+**Description:** Start an upload: validate the request, create the `draft` video, open the S3 multipart upload, persist its `UploadId` and return the handshake the client needs to send the parts.
+
+**Route:** POST /videos
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Authenticated — any user with a valid access token; the video is created in the channel of that user
+
+**Technical actions:**
+
+1. Create `src/videos/dto/create-video.dto.ts` — `CreateVideoDto` with `fileName` (`@IsString() @MinLength(1) @MaxLength(255)`), `sizeBytes` (`@IsInt() @Min(1)`) and `contentType` (`@IsString()`); the size ceiling and the allowed content types are domain rules checked by the service, not by the DTO (per `### API Contracts → POST /videos`)
+2. Edit `src/videos/videos.service.ts` — add `startUpload(userId, dto)`: call `createDraft` (SI-03.6), then `storage.createMultipartUpload(video.storage_key, video.content_type)`, save the returned `UploadId` in `upload_id`, and return `{ publicId, title, status, uploadId, partSizeBytes, totalParts }` with `partSizeBytes` from `videosConfig` and `totalParts` equal to `ceil(sizeBytes / partSizeBytes)`. When the storage call fails, the error propagates and the draft stays without `upload_id`; the reconciliation sweep (SI-03.13) expires it (per `phase-03-videos/TD-02`, `phase-03-videos/TD-06`)
+3. Create `src/videos/videos.controller.ts` — `@Controller('videos')`, `@ApiTags('videos')`, `@ApiBearerAuth()`, and `@Post()` with `@HttpCode(201)` that takes `@CurrentUser()` (the `sub` is the user id) and `@Body() dto`, and only delegates to `startUpload` (per `.claude/rules/nestjs-layer-separation.md`)
+4. Add the OpenAPI decorators of the route (`@ApiOperation`, and `@ApiResponse` for 201, 400, 401, 404, 413 and 415, the error ones with `ApiErrorEnvelope`) as `auth.controller.ts` does; the route keeps the global rate limit of 10 requests per minute (per `phase-03-videos/TD-09`, `openapi-docs-nestjs/TD-01`)
+5. Edit `src/videos/videos.module.ts` — add `VideosController` to `controllers`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideosService.startUpload` | Integration against the real database and storage: the row stores the returned `uploadId`, the multipart upload exists on the storage server, `totalParts` is 1 for a small file and 150 for the 10 GB limit | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.6 — `createDraft`, the domain exceptions and `VideosModule` with `StorageModule` exist
+
+**Acceptance criteria:**
+
+- `POST /videos` with a valid token and `{ "fileName": "a.mp4", "sizeBytes": 1000, "contentType": "video/mp4" }` returns `201` with `publicId` (11 characters), `title` `a`, `status` `draft`, a non-empty `uploadId`, `partSizeBytes` `67108864` and `totalParts` `1`
+- With `sizeBytes` `10000000000` the response has `totalParts` `150`
+- The same request without an `Authorization` header returns `401`
+- An empty `fileName`, a non-integer `sizeBytes` or an extra property returns `400` with `error` `VALIDATION_ERROR`
+- `sizeBytes` `10000000001` returns `413` `VIDEO_TOO_LARGE` and `contentType` `video/avi` returns `415` `UNSUPPORTED_VIDEO_FORMAT`; neither creates a row
+- The stored row has `upload_id` equal to the returned `uploadId`, and `ListMultipartUploads` on the storage server (with the object key as `Prefix`) lists that upload
+- The eleventh call inside one minute with the same token returns `429` (the global rate limit still applies)
+
+---
+
+### SI-03.8 — Endpoint GET /videos/:publicId/upload
+
+**Description:** Let the owner list the parts already stored for an upload that is still open, so a client that lost its connection resumes by sending only the missing parts.
+
+**Route:** GET /videos/:publicId/upload
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
+
+**Technical actions:**
+
+1. Edit `src/videos/videos.service.ts` — add `getUploadState(publicId, userId)`: load the video with `getOwnedVideoOrFail`; throw `VideoUploadNotActiveException` when `status` is not `draft` or `upload_id` is null (a draft whose storage call failed at the handshake cannot be resumed); read `storage.listParts(storage_key, upload_id)` and return `{ publicId, uploadId, partSizeBytes, totalParts, parts }` where `parts` is `{ partNumber, sizeBytes, eTag }[]` (per `phase-03-videos/TD-02`)
+2. Edit `src/videos/videos.controller.ts` — add `@Get(':publicId/upload')` with `@SkipThrottle()` (the upload endpoints are not subject to the global limit, per the revision of `phase-03-videos/TD-09`) taking `@Param('publicId')` and `@CurrentUser()`, delegating to `getUploadState`
+3. Add the OpenAPI decorators of the route (`@ApiOperation`, `@ApiResponse` for 200, 401, 404 and 409)
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideosService.getUploadState` | Integration against the real database and storage: no parts for a new upload, both parts after two are uploaded, a 404 for another channel's video, a 409 for a video that is not `draft` | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.7 — an open upload (a draft with its `upload_id`) can be created
+
+**Acceptance criteria:**
+
+- Right after `POST /videos`, `GET /videos/{publicId}/upload` by the owner returns `200` with `parts` empty and the same `uploadId`, `partSizeBytes` and `totalParts` as the handshake
+- After two parts are uploaded straight to storage, the response lists both with `partNumber`, `sizeBytes` and the `eTag` storage returned
+- A user who is not the owner, and an unknown `publicId`, both get `404` `VIDEO_NOT_FOUND`
+- A video that is `processing`, `ready` or `error` returns `409` `VIDEO_UPLOAD_NOT_ACTIVE`
+- A request without a token returns `401`
+- Twelve calls inside one minute all return `200` (the route skips the global limit)
+
+---
+
+### SI-03.9 — Endpoint GET /videos/:publicId/upload/parts/:partNumber
+
+**Description:** Hand the owner a short-lived presigned URL for one part, so the browser sends that part's bytes straight to storage without going through the API.
+
+**Route:** GET /videos/:publicId/upload/parts/:partNumber
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
+
+**Technical actions:**
+
+1. Edit `src/videos/videos.service.ts` — add `getPartUrl(publicId, userId, partNumber)`: load the video with `getOwnedVideoOrFail`; throw `VideoUploadNotActiveException` when `status` is not `draft` or `upload_id` is null; throw `InvalidPartNumberException` when `partNumber` is outside `1..totalParts` (with `totalParts` from the declared size and `VIDEO_PART_SIZE_BYTES`); otherwise return `{ partNumber, url, expiresAt }` from `storage.presignUploadPart(storage_key, upload_id, partNumber, partUrlTtlSeconds)` (per `phase-03-videos/TD-02`, `phase-03-videos/TD-03`, `phase-03-videos/TD-09`)
+2. Edit `src/videos/videos.controller.ts` — add `@Get(':publicId/upload/parts/:partNumber')` with `@SkipThrottle()`, `@Param('partNumber', ParseIntPipe)` so a non-integer becomes the existing `VALIDATION_ERROR`, and `@CurrentUser()`, delegating to `getPartUrl`
+3. Add the OpenAPI decorators of the route (`@ApiOperation`, `@ApiResponse` for 200, 400, 401, 404 and 409)
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideosService.getPartUrl` | Integration against the real database and storage: the URL host and expiry, a part uploaded through the URL returns an `eTag`, part numbers outside the range are rejected, a 404 and a 409 | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.7 — an open upload exists to ask URLs for
+
+**Acceptance criteria:**
+
+- `GET /videos/{publicId}/upload/parts/1` by the owner returns `200` with `partNumber` `1`, a `url` whose host is the host of `STORAGE_PUBLIC_ENDPOINT` and an `expiresAt` about 900 seconds ahead
+- A `PUT` of bytes to that URL (sent as the integration test does, with the signed `Host`) returns `200` and an `ETag` header
+- `partNumber` `0` and `totalParts + 1` return `400` `INVALID_PART_NUMBER`; `abc` returns `400` `VALIDATION_ERROR`
+- A user who is not the owner, and an unknown `publicId`, get `404` `VIDEO_NOT_FOUND`; a video that is not `draft` gets `409` `VIDEO_UPLOAD_NOT_ACTIVE`
+- A request without a token returns `401`
+- Twelve calls inside one minute all return `200` (the route skips the global limit)
+
+---
+
+### SI-03.10 — Endpoint POST /videos/:publicId/upload/complete
+
+**Description:** Complete the multipart upload and hand the video to the processing queue, moving it from `draft` to `processing` through one guarded transition so a repeated or concurrent request cannot complete the upload twice.
+
+**Route:** POST /videos/:publicId/upload/complete
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
+
+**Technical actions:**
+
+1. Register the queue — edit `src/app.module.ts` to import `BullModule.forRootAsync` with `inject: [queueConfig.KEY]` and a connection of `{ host, port }` from the `queue` namespace, and add `BullModule.registerQueue({ name: 'video-processing' })` to `VideosModule`, as in `library-refs.md → @nestjs/bullmq`; that page shows only the synchronous `forRoot`, so confirm the async form against the installed `@nestjs/bullmq` 11.0.5 types. Create `src/videos/video-queue.service.ts` — `VideoQueueService` with `@InjectQueue('video-processing')` and three methods: `enqueue(videoId)` calls `queue.add('process-video', { videoId }, { jobId: videoId, attempts: VIDEO_PROCESSING_ATTEMPTS, backoff: { type: 'exponential', delay: VIDEO_PROCESSING_BACKOFF_MS }, removeOnComplete: true, removeOnFail: { count: 1000 } })`; `hasLiveJob(videoId)` is true when the job exists in the waiting, active or delayed state; `removeFinishedJob(videoId)` removes the job when it is completed or failed, because a retained job with the same id makes `add` a no-op (per `phase-03-videos/TD-04`, `phase-03-videos/TD-09`)
+2. Create `src/videos/dto/complete-upload.dto.ts` — `CompleteUploadDto` with `parts`: `@IsArray() @ArrayMinSize(1) @ArrayMaxSize(10000) @ValidateNested({ each: true }) @Type(() => UploadPartDto)`, and `UploadPartDto` with `partNumber` (`@IsInt() @Min(1)`) and `eTag` (`@IsString() @IsNotEmpty()`), as in `### API Contracts → Validation Rules` (per `phase-03-videos/TD-02`)
+3. Create `src/videos/video-status.service.ts` — `VideoStatusService`, the only place that changes `status` (per `phase-03-videos/TD-06`): `startProcessing(videoId)` runs `UPDATE videos SET status = 'processing' WHERE id = :id AND status = 'draft'` and returns `true` only when exactly one row changed; `markReady(videoId, result)` and `markError(videoId, reason, from)` run guarded updates the same way (`processing → ready`; `processing → error` or `draft → error`), and an exported `isTransitionAllowed(from, to)` encodes the transition table of `### Data Model → Video`, rejecting every other pair. The worker (SI-03.12) and the sweep (SI-03.13) reuse it
+4. Edit `src/videos/videos.service.ts` — add `completeUpload(publicId, userId, parts)` in this order: (a) `getOwnedVideoOrFail`; a video already `processing` or `ready` returns `{ publicId, status, accepted: false }` with no side effect; any other status except `draft`, or a null `upload_id`, throws `VideoUploadNotActiveException`; (b) read `storage.listParts` and compare it with the submitted parts (same count as `totalParts`, same numbers, equal `eTag` ignoring surrounding quotes), throwing `InvalidUploadPartsException` with no state change; (c) `startProcessing`, and when it returns `false` (a concurrent request won) reload and answer as in (a); (d) `storage.completeMultipartUpload`, and on failure `markError(..., 'upload_complete_failed', ['processing'])` and rethrow; (e) `storage.getObjectSize` must equal `declared_size_bytes`, otherwise `markError(..., 'upload_size_mismatch', ['processing'])` and `UploadSizeMismatchException`; (f) clear `upload_id`, call `queue.enqueue(video.id)` and return `{ publicId, status: 'processing', accepted: true }`. When `enqueue` fails the video stays `processing` and the sweep (SI-03.13) re-enqueues it (per `phase-03-videos/TD-02`, `phase-03-videos/TD-06`)
+5. Edit `src/videos/videos.controller.ts` — add `@Post(':publicId/upload/complete')` with `@SkipThrottle()`, `@HttpCode(202)` and a pass-through `@Res` that switches the status to `200` when `accepted` is `false`, delegating to `completeUpload`; add its OpenAPI decorators (200, 202, 400, 401, 404, 409 and 422). Add `VideoQueueService` and `VideoStatusService` to the providers of `VideosModule`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `isTransitionAllowed` | Unit: every allowed pair of the Data Model table passes and every other pair is rejected | `src/videos/video-status.service.spec.ts` |
+| `VideoStatusService` | Integration against the real database: `startProcessing` succeeds once, two concurrent calls leave exactly one winner, `markReady` and `markError` only act from the allowed status | `src/videos/video-status.service.integration-spec.ts` |
+| `VideoQueueService` | Integration against the real Redis: the job carries `jobId`, attempts, exponential backoff and the retention options; a second `enqueue` is a no-op; after `removeFinishedJob` the same id can be added again | `src/videos/video-queue.service.integration-spec.ts` |
+| `VideosService.completeUpload` | Integration against the real database, storage and Redis: the full path, the repeated request, the invalid parts, the size mismatch; the failure of `CompleteMultipartUpload` is injected with a test double because real storage cannot be made to fail on demand | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.7 — an open upload with parts stored exists; SI-03.5 provides `listParts`, `completeMultipartUpload` and `getObjectSize`; SI-03.3 provides the queue configuration
+
+**Acceptance criteria:**
+
+- After the parts are uploaded, `POST /videos/{publicId}/upload/complete` with the listed `{ partNumber, eTag }` returns `202` with `{ publicId, status: "processing" }`; the row is `processing` with `upload_id` null, and the queue `video-processing` holds a job whose id is the video's UUID with `attempts` 3, an exponential backoff of 30000 ms, `removeOnComplete` true and `removeOnFail` with count 1000
+- Repeating the request returns `200` with the same body, calls storage's complete operation no second time and leaves exactly one job
+- Two concurrent requests produce exactly one `202`, one `200` and one job
+- A missing part or a wrong `eTag` returns `400` `INVALID_UPLOAD_PARTS`, leaves the video `draft` and enqueues nothing
+- A stored object whose size differs from `declared_size_bytes` returns `422` `UPLOAD_SIZE_MISMATCH` and leaves the video `error` with `failure_reason` `upload_size_mismatch`
+- A failing `CompleteMultipartUpload` (injected) leaves the video `error` with `failure_reason` `upload_complete_failed`
+- A video in `error` returns `409` `VIDEO_UPLOAD_NOT_ACTIVE`, and another user's video or an unknown `publicId` returns `404` `VIDEO_NOT_FOUND`
+- An empty `parts` array returns `400` `VALIDATION_ERROR` and a request without a token returns `401`
+- After `removeFinishedJob` on a retained completed job, `enqueue` adds the job again
+- Twelve calls inside one minute are not answered with `429` (the route skips the global limit)
+
+---
+
 ## Technical Specifications
 
 ### Data Model
@@ -299,7 +451,7 @@ Starts an upload: creates the draft row and the S3 multipart upload *(per phase-
 
 ---
 
-#### GET /videos/:publicId/upload (SI-03.7)
+#### GET /videos/:publicId/upload (SI-03.8)
 
 Returns the parts already stored, so a client can resume by sending only the missing ones *(per phase-03-videos/TD-02)*. Skips the global rate limit *(per phase-03-videos/TD-09)*.
 
@@ -320,7 +472,7 @@ Returns the parts already stored, so a client can resume by sending only the mis
 
 ---
 
-#### GET /videos/:publicId/upload/parts/:partNumber (SI-03.7)
+#### GET /videos/:publicId/upload/parts/:partNumber (SI-03.9)
 
 Returns one presigned `UploadPart` URL, signed with the public storage endpoint and valid for `VIDEO_PART_URL_TTL_SECONDS` (900) *(per phase-03-videos/TD-02, TD-03, TD-09)*. A batch form is not part of this phase. Skips the global rate limit *(per phase-03-videos/TD-09)*.
 
@@ -344,7 +496,7 @@ Returns one presigned `UploadPart` URL, signed with the public storage endpoint 
 
 ---
 
-#### POST /videos/:publicId/upload/complete (SI-03.8)
+#### POST /videos/:publicId/upload/complete (SI-03.10)
 
 Completes the multipart upload and hands the video to the queue *(per phase-03-videos/TD-02, TD-04, TD-06)*. Skips the global rate limit *(per phase-03-videos/TD-09)*.
 
@@ -373,7 +525,7 @@ Order of work (plan-level, built on the guarded transition of TD-06): (1) read `
 
 ---
 
-#### GET /videos/:publicId (SI-03.12)
+#### GET /videos/:publicId (SI-03.14)
 
 The owner's status and details; it is how a client follows `draft → processing → ready | error` *(per phase-03-videos/TD-06, TD-08)*. Skips the global rate limit so that polling is possible (plan-level extension of the TD-09 revision, which lists only the three upload endpoints).
 
@@ -401,7 +553,7 @@ The owner's status and details; it is how a client follows `draft → processing
 
 ---
 
-#### GET /videos/:publicId/stream (SI-03.12)
+#### GET /videos/:publicId/stream (SI-03.15)
 
 Public. Returns a presigned GET URL of the source object; the player reads it with `Range` requests and storage answers `206` *(per phase-03-videos/TD-08)*. Limited to `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE` (120) requests per minute per client IP *(per phase-03-videos/TD-09)*.
 
@@ -417,7 +569,7 @@ Public. Returns a presigned GET URL of the source object; the player reads it wi
 
 ---
 
-#### GET /videos/:publicId/download (SI-03.12)
+#### GET /videos/:publicId/download (SI-03.16)
 
 Public. Same as `stream`, but the URL is signed with `ResponseContentDisposition` set to `attachment` and the file name, so the browser saves the file *(per phase-03-videos/TD-08)*. Same public rate limit.
 
