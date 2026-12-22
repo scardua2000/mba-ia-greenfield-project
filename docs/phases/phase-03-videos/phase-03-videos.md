@@ -130,7 +130,7 @@ Canonical keys and defaults *(per phase-03-videos/TD-09, TD-10)*:
 
 **Technical actions:**
 
-1. Create `src/videos/entities/video.entity.ts` — `@Entity('videos')` with the exported enum `VideoStatus` (`draft`, `processing`, `ready`, `error`) and the columns of `### Data Model → Video` with their exact names and types (`public_id` unique `varchar(11)`, `status` enum default `draft`, `declared_size_bytes` `bigint`, `duration_seconds` `double precision`, `metadata` `jsonb`, `@CreateDateColumn` and `@UpdateDateColumn`), a `@ManyToOne(() => Channel, (channel) => channel.videos)` with `@JoinColumn({ name: 'channel_id' })`, and `@Index(['status', 'created_at'])`. Create `src/videos/entities/bigint-number.transformer.ts` and apply it to `declared_size_bytes`, because the driver returns `bigint` as a string (per `phase-03-videos/TD-06`, `phase-03-videos/TD-07`)
+1. Create `src/videos/entities/video.entity.ts` — `@Entity('videos')` with the exported enum `VideoStatus` (`draft`, `processing`, `ready`, `error`) and the columns of `### Data Model → Video` with their exact names and types (`public_id` unique `varchar(11)`, `status` enum default `draft`, `declared_size_bytes` `bigint`, `duration_seconds` `double precision`, `metadata` `jsonb`, and the timestamp columns `created_at` (`@CreateDateColumn`) and `updated_at` (`@UpdateDateColumn`)), a `@ManyToOne(() => Channel, (channel) => channel.videos)` with `@JoinColumn({ name: 'channel_id' })`, and `@Index(['status', 'created_at'])`. Create `src/videos/entities/bigint-number.transformer.ts` and apply it to `declared_size_bytes`, because the driver returns `bigint` as a string (per `phase-03-videos/TD-06`, `phase-03-videos/TD-07`)
 2. Edit `src/channels/entities/channel.entity.ts` — add the inverse side `@OneToMany(() => Video, (video) => video.channel) videos: Video[]`, as `.claude/rules/nestjs-entities.md` requires both sides of a relationship; it changes no column
 3. Generate the migration with `npm run migration:generate -- src/database/migrations/CreateVideos` against a database that is already migrated, review the generated SQL (enum `videos_status_enum`, table, unique index on `public_id`, index on `(status, created_at)`, foreign key to `channels`) and do not edit it by hand. Extend `src/database/migrations.integration-spec.ts`: import `CreateVideos…`, add `videos` to `MANAGED_TABLES`, drop `videos_status_enum` before the run, expect three migrations, and keep the `afterAll` that re-applies them
 4. Edit `src/test/create-test-data-source.ts` — make `cleanAllTables` delete from `videos` before `channels`, so no suite fails on the foreign key once a video exists
@@ -244,7 +244,7 @@ Inside the container the public endpoint (`localhost:9000`) is not reachable, so
 
 1. Create `src/videos/dto/create-video.dto.ts` — `CreateVideoDto` with `fileName` (`@IsString() @MinLength(1) @MaxLength(255)`), `sizeBytes` (`@IsInt() @Min(1)`) and `contentType` (`@IsString()`); the size ceiling and the allowed content types are domain rules checked by the service, not by the DTO (per `### API Contracts → POST /videos`)
 2. Edit `src/videos/videos.service.ts` — add `startUpload(userId, dto)`: call `createDraft` (SI-03.6), then `storage.createMultipartUpload(video.storage_key, video.content_type)`, save the returned `UploadId` in `upload_id`, and return `{ publicId, title, status, uploadId, partSizeBytes, totalParts }` with `partSizeBytes` from `videosConfig` and `totalParts` equal to `ceil(sizeBytes / partSizeBytes)`. When the storage call fails, the error propagates and the draft stays without `upload_id`; the reconciliation sweep (SI-03.13) expires it (per `phase-03-videos/TD-02`, `phase-03-videos/TD-06`)
-3. Create `src/videos/videos.controller.ts` — `@Controller('videos')`, `@ApiTags('videos')`, `@ApiBearerAuth()`, and `@Post()` with `@HttpCode(201)` that takes `@CurrentUser()` (the `sub` is the user id) and `@Body() dto`, and only delegates to `startUpload` (per `.claude/rules/nestjs-layer-separation.md`)
+3. Create `src/videos/videos.controller.ts` — `@Controller('videos')`, `@ApiTags('videos')`, `@ApiBearerAuth('access-token')` (the scheme name registered in `src/swagger/swagger-document.ts`; a bare `@ApiBearerAuth()` would point to a scheme that does not exist in the document), and `@Post()` with `@HttpCode(201)` that takes `@CurrentUser()` (the `sub` is the user id) and `@Body() dto`, and only delegates to `startUpload` (per `.claude/rules/nestjs-layer-separation.md`)
 4. Add the OpenAPI decorators of the route (`@ApiOperation`, and `@ApiResponse` for 201, 400, 401, 404, 413 and 415, the error ones with `ApiErrorEnvelope`) as `auth.controller.ts` does; the route keeps the global rate limit of 10 requests per minute (per `phase-03-videos/TD-09`, `openapi-docs-nestjs/TD-01`)
 5. Edit `src/videos/videos.module.ts` — add `VideosController` to `controllers`
 
@@ -372,8 +372,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 **Acceptance criteria:**
 
 - After the parts are uploaded, `POST /videos/{publicId}/upload/complete` with the listed `{ partNumber, eTag }` returns `202` with `{ publicId, status: "processing" }`; the row is `processing` with `upload_id` null, and the queue `video-processing` holds a job whose id is the video's UUID with `attempts` 3, an exponential backoff of 30000 ms, `removeOnComplete` true and `removeOnFail` with count 1000
-- Repeating the request returns `200` with the same body, calls storage's complete operation no second time and leaves exactly one job
-- Two concurrent requests produce exactly one `202`, one `200` and one job
+- Repeating the request, one after the other or as two concurrent requests, produces exactly one `202`; every repeat returns `200` with the same body, storage's complete operation is called once and exactly one job exists
 - A missing part or a wrong `eTag` returns `400` `INVALID_UPLOAD_PARTS`, leaves the video `draft` and enqueues nothing
 - A stored object whose size differs from `declared_size_bytes` returns `422` `UPLOAD_SIZE_MISMATCH` and leaves the video `error` with `failure_reason` `upload_size_mismatch`
 - A failing `CompleteMultipartUpload` (injected) leaves the video `error` with `failure_reason` `upload_complete_failed`
@@ -381,6 +380,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 - An empty `parts` array returns `400` `VALIDATION_ERROR` and a request without a token returns `401`
 - After `removeFinishedJob` on a retained completed job, `enqueue` adds the job again
 - Twelve calls inside one minute are not answered with `429` (the route skips the global limit)
+- `npm test` and `npm run test:e2e` finish without Jest open-handle warnings now that every `AppModule` opens a queue connection; if one appears, close the queue in an `onApplicationShutdown` hook of `VideoQueueService`
 
 ---
 
@@ -484,6 +484,200 @@ For the retry case the test sets a short backoff and two attempts through the en
 - A `processing` video with a job that is waiting or active gets no second job
 - Two overlapping `runOnce()` calls execute the work once
 - The interval is cleared when the module is destroyed, so Jest does not hang on an open handle
+
+---
+
+### SI-03.14 — Endpoint GET /videos/:publicId
+
+**Description:** Let the owner follow a video through `draft → processing → ready | error` and read its extracted details and thumbnail URL, without ever exposing the internal UUID or the storage keys.
+
+**Route:** GET /videos/:publicId
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
+
+**Technical actions:**
+
+1. Create `src/videos/dto/video-details.dto.ts` — `VideoDetailsDto`, the response class with the fields of `### API Contracts → GET /videos/:publicId` in camelCase (`publicId`, `title`, `status`, `failureReason`, `originalFilename`, `durationSeconds`, `width`, `height`, `videoCodec`, `metadata`, `thumbnailUrl`, `createdAt`, `updatedAt`), with explicit `@ApiProperty` on the nullable fields and on `metadata`, which the CLI plugin cannot infer; the `.dto.ts` suffix is what makes the plugin read the file (per `nest-cli.json`)
+2. Edit `src/videos/videos.service.ts` — add `getOwnerDetails(publicId, userId)`: load with `getOwnedVideoOrFail` and map the row to `VideoDetailsDto`; `thumbnailUrl` is `storage.presignGet(thumbnail_key, VIDEO_STREAM_URL_TTL_SECONDS).url` only when `status` is `ready` and `thumbnail_key` is set, otherwise `null`; the mapping never copies `id`, `upload_id`, `storage_key`, `channel_id` or `declared_size_bytes` (per `phase-03-videos/TD-07`, `phase-03-videos/TD-08`)
+3. Edit `src/videos/videos.controller.ts` — add `@Get(':publicId')` with `@SkipThrottle()` so a client can poll the status (a plan-level extension of the TD-09 revision, which names only the three upload routes), taking `@Param('publicId')` and `@CurrentUser()`; add its OpenAPI decorators (`@ApiOperation`, `@ApiResponse` for 200 with `VideoDetailsDto`, 401 and 404) and keep `@ApiBearerAuth('access-token')`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideosService.getOwnerDetails` | Integration against the real database and storage: a `draft` with null details, a `ready` video whose `thumbnailUrl` serves a JPEG, an `error` video with its `failureReason`, the absence of internal fields, a 404 for another channel | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.10 — the status machine and the stored details exist to be read
+
+**Acceptance criteria:**
+
+- For a `draft` the response has `status` `draft`, `failureReason`, `durationSeconds`, `width`, `height`, `videoCodec`, `metadata` and `thumbnailUrl` all `null`, and `originalFilename` and `title` set
+- For a `ready` video the details are filled and `thumbnailUrl` is a URL whose host is `STORAGE_PUBLIC_ENDPOINT`; fetching it (with the signed `Host`) returns `200` with JPEG bytes
+- For an `error` video `failureReason` carries the stored reason (for example `unsupported_media`) and `thumbnailUrl` is `null`
+- The response body contains none of the keys `id`, `uploadId`, `storageKey`, `channelId` or `declaredSizeBytes`
+- A user who is not the owner, and an unknown `publicId`, get `404` `VIDEO_NOT_FOUND`; a request without a token returns `401`
+- Twelve calls inside one minute all return `200` (the route skips the global limit)
+
+---
+
+### SI-03.15 — Endpoint GET /videos/:publicId/stream
+
+**Description:** Give anyone, signed in or not, a short-lived URL from which a player reads a `ready` video with `Range` requests, so playback starts without downloading the file and no video byte passes through the API.
+
+**Route:** GET /videos/:publicId/stream
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Anonymous — public, no token needed; only a video in `ready` is served
+
+**Technical actions:**
+
+1. Create `src/videos/public-throttle.ts` — export `PUBLIC_VIDEO_THROTTLE = { default: { limit: () => videosConfig().publicRateLimitPerMinute, ttl: 60000 } }`, using the config factory as a plain function (the Phase 01 convention for non-DI contexts) so the value is read from the environment on each request; `@Throttle` replaces the limit of the existing `default` throttler for the route, which the guard resolves at request time (checked in `@nestjs/throttler` 6.5.0: a route limit overrides the named throttler's, and a function limit is called with the execution context), so `auth.module.ts` of Phase 02 stays untouched (per `phase-03-videos/TD-09`)
+2. Create `src/videos/dto/signed-url.dto.ts` — `SignedUrlDto` with `url` and `expiresAt` (ISO 8601), shared by the stream and download routes. Edit `src/videos/videos.service.ts` — add the private `getReadyOrFail(publicId)` that looks the video up by `public_id` with no ownership check and throws `VideoNotFoundException` for an unknown id and for any status other than `ready`, so all those cases answer identically and existence is not leaked; add `getStreamUrl(publicId)` returning `storage.presignGet(storage_key, VIDEO_STREAM_URL_TTL_SECONDS)` (per `phase-03-videos/TD-08`)
+3. Edit `src/videos/videos.controller.ts` — add `@Public() @Get(':publicId/stream') @Throttle(PUBLIC_VIDEO_THROTTLE)` taking only `@Param('publicId')` and delegating to `getStreamUrl`; add its OpenAPI decorators (200 with `SignedUrlDto`, 404 with `ApiErrorEnvelope`, 429) and no `@ApiBearerAuth`, because the route is public
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideosService.getStreamUrl` | Integration against the real database and storage: a `ready` video returns a URL that serves ranged reads of the stored object, and `draft`, `processing`, `error` and unknown ids all throw the same `VIDEO_NOT_FOUND` | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.10 — videos reach `ready` through the status machine; the stored source object is what the URL points to
+
+**Acceptance criteria:**
+
+- An anonymous `GET /videos/{publicId}/stream` for a `ready` video returns `200` with `url` and `expiresAt`, the expiry about 3600 seconds ahead
+- A request to that URL with `Range: bytes=0-9` returns `206` with a `Content-Range` header and 10 bytes of the stored object
+- A video in `draft`, `processing` or `error`, and an unknown `publicId`, all return `404` `VIDEO_NOT_FOUND` with identical bodies
+- The route needs no `Authorization` header, and an invalid token sent anyway does not turn the response into `401`
+- With `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE` set to `5`, the sixth request inside one minute from the same client returns `429` and the first five return `200`
+- `GET /videos/{publicId}/stream` exposes no internal field: the body has only `url` and `expiresAt`
+
+---
+
+### SI-03.16 — Endpoint GET /videos/:publicId/download
+
+**Description:** Give anyone a short-lived URL that makes the browser save the original file under its original name, using the same public rules as streaming.
+
+**Route:** GET /videos/:publicId/download
+**Test Specs:** _pending /plan-test-specs_
+**Authorization:** Anonymous — public, no token needed; only a video in `ready` is served
+
+**Technical actions:**
+
+1. Edit `src/videos/videos.service.ts` — add `getDownloadUrl(publicId)`: `getReadyOrFail` (SI-03.15), then `storage.presignGet(storage_key, VIDEO_DOWNLOAD_URL_TTL_SECONDS, { downloadFileName: original_filename })`, which signs `ResponseContentDisposition` as `attachment` with the cleaned file name (`StorageService`, SI-03.5) (per `phase-03-videos/TD-08`)
+2. Edit `src/videos/videos.controller.ts` — add `@Public() @Get(':publicId/download') @Throttle(PUBLIC_VIDEO_THROTTLE)` delegating to `getDownloadUrl`; add its OpenAPI decorators (200 with `SignedUrlDto`, 404 with `ApiErrorEnvelope`, 429) and no `@ApiBearerAuth`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `VideosService.getDownloadUrl` | Integration against the real database and storage: the URL answers with `Content-Disposition: attachment`, a file name with quotes and a line break is cleaned, non-`ready` and unknown ids throw `VIDEO_NOT_FOUND` | `src/videos/videos.service.integration-spec.ts` (extended) |
+
+The HTTP behavior (status codes, validation wiring, authentication, rate limit) is covered by the E2E spec that `/plan-test-specs` authors for this route (see `**Test Specs:**`); no E2E row is listed here.
+
+**Dependencies:** SI-03.15 — it reuses `getReadyOrFail`, `SignedUrlDto` and the public throttle definition
+
+**Acceptance criteria:**
+
+- An anonymous `GET /videos/{publicId}/download` for a `ready` video returns `200` with `url` and `expiresAt`, the expiry about 900 seconds ahead
+- A request to that URL returns `Content-Disposition` starting with `attachment` and `filename="` followed by the original file name, and the same bytes as the stored object
+- For a video whose `original_filename` contains a `"` or a line break, the header carries no unescaped quote and no line break
+- A video in `draft`, `processing` or `error`, and an unknown `publicId`, all return `404` `VIDEO_NOT_FOUND` with the same body as the stream route
+- With `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE` set to `5`, the sixth request inside one minute from the same client returns `429`
+
+---
+
+### SI-03.17 — OpenAPI Document, Exported Spec and Manual Request Examples
+
+**Description:** Make the seven video endpoints appear correctly in the generated OpenAPI document and in the committed `openapi.json`, so the frontend can regenerate its types later, and add request examples to `api.http` so the flow can be tried by hand.
+
+**Technical actions:**
+
+1. Edit `src/openapi-export.integration-spec.ts` and add a new `src/videos/videos.openapi.integration-spec.ts` that build the document with `buildSwaggerDocument` and assert: the seven paths and methods exist; every owner route lists the `access-token` security requirement; `stream` and `download` list none; the error responses reference the `ApiErrorEnvelope` schema; and the response schemas carry the field names of `### API Contracts` byte for byte (`publicId`, `uploadId`, `partSizeBytes`, `totalParts`, `thumbnailUrl`, `expiresAt`) (per `openapi-docs-nestjs/TD-01`)
+2. Review the decorators written in SI-03.7 to SI-03.16 against that test and correct what it flags — request bodies of `POST /videos` and `POST …/complete`, the path parameters, `@ApiResponse` types for 200/202 — using `@ApiExtraModels` for any class the CLI plugin does not reach (the `.dto.ts` suffix is already in the plugin options)
+3. Regenerate the committed spec with `npm run openapi:export` inside `nestjs-api` and commit the updated `nestjs-project/openapi.json`; the existing `src/openapi-export.integration-spec.ts` stays green
+4. Add a `# VIDEOS` section to `nestjs-project/api.http` with one request per route in flow order (start, state, part URL, complete, details, stream, download), using the `@accessToken` variable the file already defines and placeholders for `publicId` and `partNumber`
+5. Do not run `scripts/sync-openapi.sh` and do not touch `next-frontend/`: copying the spec and regenerating `lib/api/types.gen.ts` belongs to the frontend work of a later phase, and the repository has no CI check that compares the two
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| OpenAPI document | Integration: the seven routes, their security requirements, the error envelope and the response field names | `src/videos/videos.openapi.integration-spec.ts` |
+| Exported spec | Integration: the exported file contains the seven paths | `src/openapi-export.integration-spec.ts` (extended) |
+
+**Dependencies:** SI-03.14 and SI-03.16 — all seven routes and their decorators exist
+
+**Acceptance criteria:**
+
+- `GET /api/docs-json` with `SWAGGER_ENABLED=true` lists `POST /videos`, `GET /videos/{publicId}`, `GET /videos/{publicId}/upload`, `GET /videos/{publicId}/upload/parts/{partNumber}`, `POST /videos/{publicId}/upload/complete`, `GET /videos/{publicId}/stream` and `GET /videos/{publicId}/download`
+- The five owner routes declare the `access-token` bearer requirement and the two public routes declare none
+- Each documented error response of the seven routes references `ApiErrorEnvelope`
+- `nestjs-project/openapi.json` was regenerated by `npm run openapi:export` and contains the seven paths, and `git diff --stat` shows `nestjs-project/openapi.json` and no change under `next-frontend/`
+- `npm test` and `npm run test:e2e`, including `swagger.e2e-spec.ts`, pass
+- The `api.http` requests cover all seven routes in flow order
+
+---
+
+### SI-03.18 — End-to-End Flow, Proportional Large Upload and the 10 GB Manual Script
+
+**Description:** Prove the whole feature against the real Compose services: a user registers, uploads a video in parts straight to storage, completes it, the worker processes it, and the video is streamed and downloaded; add a multipart test with many parts and a manual script that exercises the 10 GB ceiling, because a 10 GB file does not belong in the automated suite.
+
+**Technical actions:**
+
+1. Create `test/videos.e2e-spec.ts` — boots the application like `test/auth.e2e-spec.ts` (global pipe and both filters), registers and confirms a user, logs in, and runs the full flow with `supertest` for the API calls and `node:http` for the storage calls (sending the signed `Host`): `POST /videos`, three parts of 5 MiB, 5 MiB and a smaller last one (the multipart minimum), `GET …/upload`, `POST …/complete`, then polling `GET /videos/:publicId` until `ready` or a 90-second limit, then `stream` and `download` as an anonymous caller, ending with a ranged read of the stream URL. A first check calls `queue.getWorkersCount()` and fails with the message "start the video-worker service" when it is zero, instead of timing out (per `phase-03-videos/TD-04`, `phase-03-videos/TD-11`)
+2. In the same file add the negative flows that need the whole stack: a text file named `.mp4` ends `error` with `unsupported_media`; an upload abandoned and then aged past the expiry (an `UPDATE` of `created_at`, then `ReconciliationService.runOnce()`) ends `error` with `upload_expired`; another user gets `404` on every owner route; the public routes answer `404` for a video that is not `ready` (per `phase-03-videos/TD-06`, `phase-03-videos/TD-08`)
+3. Create `test/videos-large-upload.e2e-spec.ts` — a multipart test with a real 600 MiB sparse-content file generated on disk in a temporary directory (10 parts of 64 MiB, `VIDEO_PART_SIZE_BYTES` default) streamed in `Readable` chunks to the presigned part URLs, then completed and checked with `getObjectSize`; it asserts that the API process memory (`process.memoryUsage().rss`) grows by less than 200 MiB during the upload, which shows the bytes do not pass through the API (the 200 MiB threshold is a plan-level value to calibrate on first run); the file is deleted in `afterAll`. The test is skipped unless `RUN_LARGE_UPLOAD_TEST=true` so the default suite stays fast
+4. Create `scripts/upload-10gb.sh` at the repository root (LF endings through `.gitattributes`, SI-03.1) — a manual script that creates a 10,000,000,000-byte file, logs in with the credentials of a confirmed test user, performs the handshake, uploads the 150 parts with `curl` against the presigned URLs, completes the upload and polls the status; run on the host against `http://localhost:3000`, it prints the elapsed time and the API container's memory (`docker stats --no-stream`) before and after. Its result is recorded in `progress.md` and the script is not part of `npm test`
+5. Document in `nestjs-project/test/README.md` how to run the three suites (`npm run test:e2e`, with `RUN_LARGE_UPLOAD_TEST=true`, and the script) and that the `video-worker` service must be running for the first two
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| Full upload flow, negative flows | E2E over the real stack (database, Redis, storage, worker, FFmpeg) | `test/videos.e2e-spec.ts` |
+| Large multipart upload | E2E, opt-in through `RUN_LARGE_UPLOAD_TEST` | `test/videos-large-upload.e2e-spec.ts` |
+
+**Dependencies:** SI-03.13 — the worker and the sweep run; SI-03.17 — the document and the routes are final
+
+**Acceptance criteria:**
+
+- With the `video-worker` service running, `test/videos.e2e-spec.ts` passes: a generated MP4 reaches `ready` with `durationSeconds` greater than 0 and a thumbnail URL that serves a JPEG, `stream` answers a ranged read with `206`, and `download` answers with `Content-Disposition: attachment`
+- With the worker stopped, the suite fails at its first check with the message "start the video-worker service" and not with a timeout
+- The text file named `.mp4` ends `error` with `unsupported_media`; the aged draft ends `error` with `upload_expired`; another user gets `404` on every owner route
+- With `RUN_LARGE_UPLOAD_TEST=true`, the 600 MiB upload completes with `getObjectSize` equal to the file size and the API's resident memory grows by less than 200 MiB
+- `scripts/upload-10gb.sh` completes a 10,000,000,000-byte upload through 150 parts, the video reaches `ready` or `error` as the worker decides, and the API container stays responsive (`GET /` answers during the upload); its measured times and memory are written to `progress.md`
+- `npm run test:e2e` (without the opt-in) passes and leaves no object, row or temporary file behind
+
+---
+
+### SI-03.19 — AI Documentation: CLAUDE.md Files and Architecture Diagram
+
+**Description:** Update the AI instruction files and the architecture diagram so they describe what the code now contains — the videos module, its endpoints, the queue, the worker and the storage — and nothing it does not.
+
+**Technical actions:**
+
+1. Edit `CLAUDE.md` at the repository root — in `## Architecture`, replace `Message Queue (TBD)` with the chosen queue (BullMQ on Redis), name the object storage server (`pgsty/silo`, S3-compatible) and the worker entrypoint, and in `## Repository Structure` state that the backend now has the `videos`, `storage` and `media` modules and a `worker` entrypoint (per `phase-03-videos/TD-01`, `phase-03-videos/TD-04`)
+2. Edit `nestjs-project/CLAUDE.md` — add a `## Videos` section covering: the module layout (`src/videos/`, `src/storage/`, `src/media/`, `src/worker/`), the seven endpoints with their authentication, the status cycle and who performs each transition, the Compose services (`redis`, `storage`, `storage-init`, `video-worker`) and their health checks, the environment keys by reference to `.env.example`, how to start and stop the worker, the scripts `start:worker` and `start:worker:dev`, how to run the large-upload test and `scripts/upload-10gb.sh`, and the policy that FFmpeg runs only as a child process with an argument array
+3. Edit `nestjs-project/CLAUDE.md` — in `Services:` add `redis`, `storage`, `storage-init` and `video-worker` with their ports and roles, and in the verification commands add the health checks used in SI-03.2 (`redis-cli ping`, the storage `live` endpoint)
+4. Edit `docs/diagrams/software-arch.mermaid` — change the `ContainerQueue` technology from `TBD` to `BullMQ (Redis)` and the storage technology from `S3 or MinIO` to the chosen server, keeping the diagram's relations
+5. Verify every path, command, endpoint, environment key and service name written in these files against the code and `compose.yaml`; remove anything the repository does not contain (per the requirement that documentation citing files or behavior that do not exist fails the delivery)
+
+**Tests:** _(empty — documentation)_
+
+**Dependencies:** SI-03.18 — the documented behavior exists and has been exercised
+
+**Acceptance criteria:**
+
+- The root `CLAUDE.md` no longer contains `TBD` for the message queue and names BullMQ and Redis
+- `nestjs-project/CLAUDE.md` has a `## Videos` section listing the seven routes exactly as in `### API Contracts`
+- Every file path written in the changed sections exists, and every `npm run` script and `docker compose` service written there exists in `package.json` and `compose.yaml`
+- Every environment key written in the changed sections appears in `.env.example`
+- `docs/diagrams/software-arch.mermaid` shows `BullMQ (Redis)` as the queue technology and still renders (the file keeps its relations)
+- `git grep -n "TBD" -- CLAUDE.md docs/diagrams` returns nothing for the queue
 
 ---
 
@@ -779,10 +973,60 @@ Runs in the worker process every `VIDEO_RECONCILE_INTERVAL_SECONDS` (300) with a
 
 ## Dependency Map
 
-<!-- Dep Map will be written in Phase B -->
+```
+SI-03.1 (root)
+└── SI-03.2 — depends on SI-03.1 (the rebuilt image is the one the new services run next to)
+    └── SI-03.3 — depends on SI-03.2 (the Compose services and keys exist before the application reads them)
+        ├── SI-03.4 — depends on SI-03.3 (configuration namespaces exist before the module and entity)
+        └── SI-03.5 — depends on SI-03.3 and also SI-03.2 (the storage namespace and SDK packages exist; the real storage runs for its tests)
+            ├── SI-03.6 — depends on SI-03.5 and also SI-03.4 (entity and module exist; `sourceKey` builds `storage_key`)
+            │   └── SI-03.7 — depends on SI-03.6 (draft creation and domain exceptions exist)
+            │       ├── SI-03.8 — depends on SI-03.7 (an open upload can be created)
+            │       ├── SI-03.9 — depends on SI-03.7 (an open upload can be created)
+            │       └── SI-03.10 — depends on SI-03.7 and also SI-03.5, SI-03.3 (an open upload with stored parts exists; queue configuration and storage methods exist)
+            │           ├── SI-03.14 — depends on SI-03.10 (the status machine and stored details exist to be read)
+            │           └── SI-03.15 — depends on SI-03.10 (videos reach `ready` through the status machine)
+            │               └── SI-03.16 — depends on SI-03.15 (it reuses `getReadyOrFail`, `SignedUrlDto` and the public throttle)
+            │                   └── SI-03.17 — depends on SI-03.16 and also SI-03.14 (all seven routes and their decorators exist)
+            │                       └── SI-03.18 — depends on SI-03.17 and also SI-03.13 (the worker and the sweep run; the document and routes are final)
+            │                           └── SI-03.19 — depends on SI-03.18 (the documented behavior exists and has been exercised)
+            └── SI-03.11 — depends on SI-03.5 and also SI-03.1 (FFmpeg is in the image; the storage service issues the URL the URL-reading test uses)
+                └── SI-03.12 — depends on SI-03.11 and also SI-03.10 (the queue, producer and status service exist; the media service exists)
+                    └── SI-03.13 — depends on SI-03.12 (the worker module and queue service are wired in the worker)
+```
+
+Every dependency of an SI is listed on its own line; the tree parent is its latest prerequisite. SI-03.1 to SI-03.6 are infrastructure, configuration, data and storage; SI-03.7 to SI-03.10 are the upload endpoints; SI-03.11 to SI-03.13 are the media service, the worker and the sweep; SI-03.14 to SI-03.16 are the read endpoints; SI-03.17 to SI-03.19 close the phase with the OpenAPI document, the end-to-end proof and the AI documentation. SI-03.11 can be built in parallel with SI-03.7 to SI-03.10 once SI-03.5 exists.
 
 ---
 
 ## Deliverables
 
-<!-- Deliverables will be written in Phase B -->
+- [ ] SI-03.1 — Install a Pinned FFmpeg in the Dev Image and Normalize Line Endings
+- [ ] SI-03.2 — Add Redis, the Storage Server and the Bucket Bootstrap to Docker Compose
+- [ ] SI-03.3 — Pin the New Dependencies and Add the Storage, Queue and Video Configuration
+- [ ] SI-03.4 — Video Entity, Migration and Module Skeleton
+- [ ] SI-03.5 — Storage Module with Multipart, Presigning and Object Access
+- [ ] SI-03.6 — Domain Exceptions, Public Identifier and Draft Creation
+- [ ] SI-03.7 — Endpoint POST /videos
+- [ ] SI-03.8 — Endpoint GET /videos/:publicId/upload
+- [ ] SI-03.9 — Endpoint GET /videos/:publicId/upload/parts/:partNumber
+- [ ] SI-03.10 — Endpoint POST /videos/:publicId/upload/complete
+- [ ] SI-03.11 — Media Service: ffprobe, Container Validation and Thumbnail
+- [ ] SI-03.12 — Worker Entrypoint, Compose Service and Video Processor
+- [ ] SI-03.13 — Reconciliation Sweep
+- [ ] SI-03.14 — Endpoint GET /videos/:publicId
+- [ ] SI-03.15 — Endpoint GET /videos/:publicId/stream
+- [ ] SI-03.16 — Endpoint GET /videos/:publicId/download
+- [ ] SI-03.17 — OpenAPI Document, Exported Spec and Manual Request Examples
+- [ ] SI-03.18 — End-to-End Flow, Proportional Large Upload and the 10 GB Manual Script
+- [ ] SI-03.19 — AI Documentation: CLAUDE.md Files and Architecture Diagram
+
+**Full test suites:**
+
+- [ ] Backend tests pass (`docker compose exec nestjs-api npm test -- --runInBand`)
+- [ ] E2E tests pass with the `video-worker` service running (`docker compose exec nestjs-api npm run test:e2e`)
+- [ ] Type/compilation checks pass (`docker compose exec nestjs-api npx tsc --noEmit`, exit code 0)
+- [ ] Lint passes (`docker compose exec nestjs-api npm run lint`)
+- [ ] The opt-in large upload test passes (`docker compose exec -e RUN_LARGE_UPLOAD_TEST=true nestjs-api npm run test:e2e -- videos-large-upload`)
+- [ ] `docker compose up -d` starts `db`, `mailpit`, `redis`, `storage`, `storage-init`, `nestjs-api` and `video-worker`, and `docker compose ps -a` shows `storage-init` exited with code 0
+- [ ] The 10 GB manual script completes and its measurements are recorded in `progress.md` (`scripts/upload-10gb.sh`, run on the host)
