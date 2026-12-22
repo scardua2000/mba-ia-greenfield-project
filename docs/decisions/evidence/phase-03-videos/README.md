@@ -34,3 +34,13 @@ docker run --rm --network spike-net -v "$PWD":/spike -v "$PWD/out":/out spike-ff
 ```
 
 `ffmpeg_range_spike.py` reuses the object uploaded by `ffmpeg_presigned_spike.py`.
+
+## Container identification (`format_probe.sh`)
+
+Generates an MP4, an H.264 MOV and an HEVC MOV and prints `format_name`, `major_brand` and stream codecs from `ffprobe`.
+
+```bash
+docker run --rm --entrypoint sh -v "$PWD":/spike jrottenberg/ffmpeg:7-alpine -c "apk add --no-cache python3 >/dev/null 2>&1; sh /spike/format_probe.sh"
+```
+
+Result (2026-12-21): MP4 -> `format_name=mov,mp4,m4a,3gp,3g2,mj2`, `major_brand=isom`; MOV (H.264) and MOV (HEVC) -> same `format_name`, `major_brand=qt  `.
