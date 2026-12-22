@@ -1,0 +1,36 @@
+# Phase 03 research evidence
+
+Throwaway spikes behind the measurements cited in `docs/decisions/technical-decisions-phase-03-videos.md`. They are not part of the application and are not run by `npm test`.
+
+Measured on 2026-12-21 (Docker Desktop, Windows host).
+
+## S3 compatibility (`s3_compat_spike.py`)
+
+Exercises multipart upload with presigned part URLs, CORS, `ListParts`, `Range` reads, download disposition, host binding of the signature and lifecycle/abort calls against one S3-compatible server.
+
+```bash
+docker run -d --name spike-silo -p 19000:9000 -e MINIO_ROOT_USER=spikeadmin -e MINIO_ROOT_PASSWORD=spikeadmin123 pgsty/silo:RELEASE.2026-12-16T00-00-00Z server /data
+docker run -d --name spike-rustfs -p 19100:9000 -e RUSTFS_ACCESS_KEY=spikeadmin -e RUSTFS_SECRET_KEY=spikeadmin123 rustfs/rustfs:1.1.0 /data
+python -m venv venv && venv/bin/pip install boto3
+venv/bin/python s3_compat_spike.py silo 19000 spikeadmin spikeadmin123
+```
+
+Run it once per server (`venv/bin/python s3_compat_spike.py rustfs 19100 spikeadmin spikeadmin123`). `s3_cors_spike.py <port> <key> <secret>` then applies an explicit bucket CORS configuration and repeats the preflight and the part upload, to separate the server default from the configured behavior.
+
+Header lookups use the case-insensitive `http.client` message object; an earlier draft used a plain `dict` and reported false `null` values for servers that send lowercase header names.
+
+## FFmpeg reading through a presigned URL (`ffmpeg_presigned_spike.py`, `ffmpeg_range_spike.py`)
+
+Generates an MP4 whose `moov` atom is at the end of the file, uploads it to the storage server, and runs `ffprobe` / `ffmpeg` against a presigned GET URL, reading the HTTP protocol statistics (`bytes read`, `seeks`) from the `-v debug` log.
+
+```bash
+docker network create spike-net && docker network connect spike-net spike-silo
+docker build -t spike-ffmpeg -f Dockerfile.ffmpeg .
+printf 'FROM spike-ffmpeg
+RUN apt-get update && apt-get install -y --no-install-recommends python3-boto3 && rm -rf /var/lib/apt/lists/*
+' | docker build -t spike-ffpy -f - .
+docker run --rm --network spike-net -v "$PWD":/spike -v "$PWD/out":/out spike-ffpy python3 /spike/ffmpeg_presigned_spike.py
+docker run --rm --network spike-net -v "$PWD":/spike -v "$PWD/out":/out spike-ffpy python3 /spike/ffmpeg_range_spike.py
+```
+
+`ffmpeg_range_spike.py` reuses the object uploaded by `ffmpeg_presigned_spike.py`.
