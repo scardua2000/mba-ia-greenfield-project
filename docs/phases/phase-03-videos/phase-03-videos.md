@@ -1,0 +1,324 @@
+---
+kind: phase
+name: phase-03-videos
+test_specs_aware: true
+sources_mtime:
+  docs/phases/phase-03-videos/context.md: "2026-12-22T11:48:11-03:00"
+  docs/phases/phase-03-videos/library-refs.md: "2026-12-22T11:48:11-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:48:11-03:00"
+  docs/decisions/technical-decisions-openapi-docs-nestjs.md: "2026-12-21T14:01:08-03:00"
+---
+
+# Phase 03 — Upload e Processamento de Vídeos
+
+## Objective
+
+Deliver direct-to-storage upload of videos up to 10 GB with automatic draft pre-registration, background processing through a queue and a separate FFmpeg worker (duration, metadata and thumbnail), a unique short URL identifier per video, and streaming and download through short-lived presigned URLs, with storage, queue and worker running as real services in Docker Compose.
+
+---
+
+## Step Implementations
+
+<!-- SIs will be written in Phase B -->
+
+---
+
+## Technical Specifications
+
+### Data Model
+
+#### Video
+
+| Column | Type | Constraints | Notes |
+|--------|------|-------------|-------|
+| id | uuid | PK, generated | Internal identifier: foreign keys and the queue `jobId`; never exposed outside the backend *(per phase-03-videos/TD-07)* |
+| public_id | varchar(11) | unique, not null | 11 characters from a 64-symbol URL-safe alphabet, random; the only identifier in API paths and storage keys; creation retries on a unique violation *(per phase-03-videos/TD-07)* |
+| channel_id | uuid | FK → channels.id, not null | Owner: videos belong to the channel of the uploading user *(per phase-03-videos/TD-02)* |
+| title | varchar(255) | not null | Starts as the original file name without its extension; editable in Phase 04 *(per phase-03-videos/TD-02)* |
+| status | enum `videos_status_enum` | not null, default `draft` | `draft`, `processing`, `ready`, `error` *(per phase-03-videos/TD-06)* |
+| failure_reason | text | nullable | Reason when `status = error`; values listed in the Error Catalog *(per phase-03-videos/TD-06)* |
+| original_filename | varchar(255) | not null | Name sent at the upload handshake *(per phase-03-videos/TD-02)* |
+| declared_size_bytes | bigint | not null | Size declared at the handshake, at most `VIDEO_MAX_SIZE_BYTES`; re-checked against the storage object at completion *(per phase-03-videos/TD-02)* |
+| content_type | varchar(100) | not null | `video/mp4` or `video/quicktime` *(per phase-03-videos/TD-02)* |
+| upload_id | varchar(255) | nullable | S3 `UploadId` of the multipart upload; kept while the upload is active so a later request can list parts and complete it *(per phase-03-videos/TD-02, TD-06)* |
+| storage_key | varchar(255) | not null | `videos/{public_id}/source.<extension>` *(per phase-03-videos/TD-03)* |
+| thumbnail_key | varchar(255) | nullable | `videos/{public_id}/thumb.jpg`, set by the worker *(per phase-03-videos/TD-03, TD-05)* |
+| duration_seconds | double precision | nullable | `format.duration` from `ffprobe`, set by the worker *(per phase-03-videos/TD-05)* |
+| width | integer | nullable | First video stream *(per phase-03-videos/TD-05)* |
+| height | integer | nullable | First video stream *(per phase-03-videos/TD-05)* |
+| video_codec | varchar(50) | nullable | First video stream codec name *(per phase-03-videos/TD-05)* |
+| metadata | jsonb | nullable | Remaining `ffprobe` fields: container name, `major_brand`, bit rate, frame rate, size, audio stream data *(per phase-03-videos/TD-05)* |
+| created_at | timestamp | not null, auto-generated | `@CreateDateColumn`; the draft expiry is measured from it *(per phase-03-videos/TD-09)* |
+| updated_at | timestamp | not null, auto-generated | `@UpdateDateColumn` |
+
+**Relations:** Video → Channel (many-to-one, owning side via `channel_id`; the `Channel` entity is not modified)
+**Indexes:** `(public_id)` — unique; `(status, created_at)` — serves the reconciliation sweep (expired drafts, stuck `processing`) *(plan-level choice)*
+**Status transitions** *(per phase-03-videos/TD-06 revisions)*: `draft → processing` (API, one guarded `UPDATE … WHERE status = 'draft'` affecting one row); `processing → ready` and `processing → error` (worker); `draft → error` with reason `upload_expired` (sweep, after `VIDEO_DRAFT_EXPIRY_HOURS`); `processing → error` by the API when completing the multipart upload or the size check fails (plan-level extension of TD-06, which lists only the worker for this transition). Every other transition is rejected.
+**Implementation notes:** `bigint` columns arrive from the driver as strings, so `declared_size_bytes` needs a numeric transformer (10,000,000,000 is well below 2^53); the migration is generated with `npm run migration:generate`, named `CreateVideos`, and `nestjs-project/src/database/migrations.integration-spec.ts` must list `videos` among its managed tables, drop `videos_status_enum` before the run and expect three migrations.
+
+### API Contracts
+
+> Error responses follow the envelope `{ statusCode, error, message }` of `phase-02-auth/TD-07`. A missing or invalid access token is rejected by the global JWT guard with NestJS's default body (`{ "message": "Unauthorized", "statusCode": 401 }`, not a domain error). Field names that a TD does not spell out are plan-level choices in camelCase, matching the names `thumbnailUrl` and `expiresAt` fixed by `phase-03-videos/TD-08`. "Owner" means the authenticated user whose channel owns the video; every owner endpoint answers `404 VIDEO_NOT_FOUND` for a video of another channel, so existence is not leaked (the stance of `phase-03-videos/TD-08`, extended here to owner endpoints).
+
+#### POST /videos (SI-03.7)
+
+Starts an upload: creates the draft row and the S3 multipart upload *(per phase-03-videos/TD-02, TD-06)*. Keeps the global rate limit of 10 requests per minute (one call per upload).
+
+**Request headers:**
+- Content-Type: application/json
+- Authorization: Bearer {access_token}
+
+**Request body:**
+- fileName: string, required — 1 to 255 characters; becomes `original_filename` and, without its extension, the initial `title`
+- sizeBytes: integer, required — greater than 0; the upper bound is a domain rule (`VIDEO_TOO_LARGE`), not a DTO rule
+- contentType: string, required — must be `video/mp4` or `video/quicktime` (domain rule `UNSUPPORTED_VIDEO_FORMAT`); it also decides the stored extension (`.mp4` or `.mov`), the file name never does
+
+**Response 201:**
+- publicId: string — 11 characters
+- title: string
+- status: string — always `draft`
+- uploadId: string — the S3 multipart `UploadId`
+- partSizeBytes: integer — `VIDEO_PART_SIZE_BYTES` (67,108,864), chosen by the server
+- totalParts: integer — `ceil(sizeBytes / partSizeBytes)`, at most 150 at the 10 GB limit
+
+**Error responses:**
+- 400 VALIDATION_ERROR: body fails schema validation
+- 401: missing or invalid access token
+- 404 CHANNEL_NOT_FOUND: the authenticated user has no channel
+- 413 VIDEO_TOO_LARGE: `sizeBytes` is greater than `VIDEO_MAX_SIZE_BYTES`
+- 415 UNSUPPORTED_VIDEO_FORMAT: `contentType` is neither `video/mp4` nor `video/quicktime`
+
+---
+
+#### GET /videos/:publicId/upload (SI-03.7)
+
+Returns the parts already stored, so a client can resume by sending only the missing ones *(per phase-03-videos/TD-02)*. Skips the global rate limit *(per phase-03-videos/TD-09)*.
+
+**Request headers:**
+- Authorization: Bearer {access_token}
+
+**Response 200:**
+- publicId: string
+- uploadId: string
+- partSizeBytes: integer
+- totalParts: integer
+- parts: array of `{ partNumber: integer, sizeBytes: integer, eTag: string }` — every page of S3 `ListParts` (at most 1,000 parts per page; `IsTruncated` and `NextPartNumberMarker` are followed)
+
+**Error responses:**
+- 401: missing or invalid access token
+- 404 VIDEO_NOT_FOUND: unknown `publicId` or not the owner
+- 409 VIDEO_UPLOAD_NOT_ACTIVE: the video is not in `draft`
+
+---
+
+#### GET /videos/:publicId/upload/parts/:partNumber (SI-03.7)
+
+Returns one presigned `UploadPart` URL, signed with the public storage endpoint and valid for `VIDEO_PART_URL_TTL_SECONDS` (900) *(per phase-03-videos/TD-02, TD-03, TD-09)*. A batch form is not part of this phase. Skips the global rate limit *(per phase-03-videos/TD-09)*.
+
+**Request headers:**
+- Authorization: Bearer {access_token}
+
+**Request path parameters:**
+- partNumber: integer — 1 to `totalParts` of the video
+
+**Response 200:**
+- partNumber: integer
+- url: string — presigned `PUT` URL; the browser sends the part bytes to it and reads the `ETag` response header
+- expiresAt: string — ISO 8601 timestamp
+
+**Error responses:**
+- 400 VALIDATION_ERROR: `partNumber` is not an integer
+- 400 INVALID_PART_NUMBER: `partNumber` is outside 1 to `totalParts`
+- 401: missing or invalid access token
+- 404 VIDEO_NOT_FOUND: unknown `publicId` or not the owner
+- 409 VIDEO_UPLOAD_NOT_ACTIVE: the video is not in `draft`
+
+---
+
+#### POST /videos/:publicId/upload/complete (SI-03.8)
+
+Completes the multipart upload and hands the video to the queue *(per phase-03-videos/TD-02, TD-04, TD-06)*. Skips the global rate limit *(per phase-03-videos/TD-09)*.
+
+Order of work (plan-level, built on the guarded transition of TD-06): (1) read `ListParts` and check the submitted list against it, with no state change; (2) guarded update `draft → processing`; (3) `CompleteMultipartUpload`; (4) `HeadObject` and compare its size with `declared_size_bytes`; (5) enqueue the job with `jobId` equal to the internal id. A failure in step 3 or 4 moves the video to `error` (`upload_complete_failed` or `upload_size_mismatch`).
+
+**Request headers:**
+- Content-Type: application/json
+- Authorization: Bearer {access_token}
+
+**Request body:**
+- parts: array, required — 1 to 10,000 items of `{ partNumber: integer, eTag: string }`, both required; `partNumber` at least 1
+
+**Response 202:**
+- publicId: string
+- status: string — `processing`
+
+**Response 200:** same body, returned without any side effect when the video is already `processing` or `ready` (a repeated request does not touch storage)
+
+**Error responses:**
+- 400 VALIDATION_ERROR: body fails schema validation
+- 400 INVALID_UPLOAD_PARTS: the submitted parts do not match what storage lists (missing part, wrong `eTag`, or a part count different from `totalParts`)
+- 401: missing or invalid access token
+- 404 VIDEO_NOT_FOUND: unknown `publicId` or not the owner
+- 409 VIDEO_UPLOAD_NOT_ACTIVE: the video is in `error`
+- 422 UPLOAD_SIZE_MISMATCH: the stored object size differs from `declared_size_bytes`; the video is moved to `error`
+
+---
+
+#### GET /videos/:publicId (SI-03.12)
+
+The owner's status and details; it is how a client follows `draft → processing → ready | error` *(per phase-03-videos/TD-06, TD-08)*. Skips the global rate limit so that polling is possible (plan-level extension of the TD-09 revision, which lists only the three upload endpoints).
+
+**Request headers:**
+- Authorization: Bearer {access_token}
+
+**Response 200:**
+- publicId: string
+- title: string
+- status: string — `draft`, `processing`, `ready` or `error`
+- failureReason: string or null — set only when `status` is `error`
+- originalFilename: string
+- durationSeconds: number or null
+- width: integer or null
+- height: integer or null
+- videoCodec: string or null
+- metadata: object or null — the remaining `ffprobe` fields
+- thumbnailUrl: string or null — presigned GET URL of `thumb.jpg`, valid for `VIDEO_STREAM_URL_TTL_SECONDS`, present only when `status` is `ready` *(per phase-03-videos/TD-08)*
+- createdAt: string — ISO 8601
+- updatedAt: string — ISO 8601
+
+**Error responses:**
+- 401: missing or invalid access token
+- 404 VIDEO_NOT_FOUND: unknown `publicId` or not the owner
+
+---
+
+#### GET /videos/:publicId/stream (SI-03.12)
+
+Public. Returns a presigned GET URL of the source object; the player reads it with `Range` requests and storage answers `206` *(per phase-03-videos/TD-08)*. Limited to `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE` (120) requests per minute per client IP *(per phase-03-videos/TD-09)*.
+
+**Request headers:** none required.
+
+**Response 200:**
+- url: string — valid for `VIDEO_STREAM_URL_TTL_SECONDS` (3600)
+- expiresAt: string — ISO 8601
+
+**Error responses:**
+- 404 VIDEO_NOT_FOUND: unknown `publicId`, or the video is not `ready`
+- 429: the public rate limit is exceeded (NestJS throttler default body)
+
+---
+
+#### GET /videos/:publicId/download (SI-03.12)
+
+Public. Same as `stream`, but the URL is signed with `ResponseContentDisposition` set to `attachment` and the file name, so the browser saves the file *(per phase-03-videos/TD-08)*. Same public rate limit.
+
+**Request headers:** none required.
+
+**Response 200:**
+- url: string — valid for `VIDEO_DOWNLOAD_URL_TTL_SECONDS` (900)
+- expiresAt: string — ISO 8601
+
+**Error responses:**
+- 404 VIDEO_NOT_FOUND: unknown `publicId`, or the video is not `ready`
+- 429: the public rate limit is exceeded
+
+---
+
+#### Validation Rules — Videos
+
+- `fileName`: required string, 1 to 255 characters; when it goes into the `Content-Disposition` header, the characters `"`, `\`, CR, LF and other control characters are removed from the header copy while `original_filename` keeps the value as sent (plan-level hardening against header injection)
+- `sizeBytes`: required integer, greater than 0; greater than `VIDEO_MAX_SIZE_BYTES` is `VIDEO_TOO_LARGE`
+- `contentType`: required string; anything other than `video/mp4` and `video/quicktime` is `UNSUPPORTED_VIDEO_FORMAT`
+- `partNumber` (path): integer; outside 1 to `totalParts` is `INVALID_PART_NUMBER`
+- `parts` (body): array of 1 to 10,000 objects, each with integer `partNumber` of at least 1 and non-empty string `eTag`
+
+### Authorization Matrix
+
+| Endpoint | Anonymous | Authenticated (not the owner) | Owner |
+|----------|-----------|-------------------------------|-------|
+| POST /videos | ✗ | ✓ (creates in their own channel) | ✓ |
+| GET /videos/:publicId/upload | ✗ | ✗ (404 VIDEO_NOT_FOUND) | ✓ |
+| GET /videos/:publicId/upload/parts/:partNumber | ✗ | ✗ (404 VIDEO_NOT_FOUND) | ✓ |
+| POST /videos/:publicId/upload/complete | ✗ | ✗ (404 VIDEO_NOT_FOUND) | ✓ |
+| GET /videos/:publicId | ✗ | ✗ (404 VIDEO_NOT_FOUND) | ✓ |
+| GET /videos/:publicId/stream | ✓ (video `ready` only) | ✓ (video `ready` only) | ✓ (video `ready` only) |
+| GET /videos/:publicId/download | ✓ (video `ready` only) | ✓ (video `ready` only) | ✓ (video `ready` only) |
+
+The authenticated column needs a valid access token; a user who has one has a confirmed email, because the login of Phase 02 rejects unconfirmed accounts *(per phase-03-videos/TD-02)*. `stream` and `download` are `@Public()` *(per phase-03-videos/TD-08)*. The owner is resolved through the channel: `sub` of the JWT is the user id, and the channel is the row of `channels` whose `user_id` equals it.
+
+### Error Catalog
+
+| errorCode | HTTP | Trigger |
+|-----------|------|---------|
+| VIDEO_NOT_FOUND | 404 | Unknown `publicId`; owner endpoint called by a user who is not the owner; `stream` or `download` for a video that is not `ready` |
+| CHANNEL_NOT_FOUND | 404 | The authenticated user has no channel (should not happen: the channel is created at registration) |
+| VIDEO_TOO_LARGE | 413 | `sizeBytes` greater than `VIDEO_MAX_SIZE_BYTES` at the upload handshake |
+| UNSUPPORTED_VIDEO_FORMAT | 415 | `contentType` is neither `video/mp4` nor `video/quicktime` |
+| VIDEO_UPLOAD_NOT_ACTIVE | 409 | Upload status, part URL or completion requested for a video that is not in the state the operation needs (`draft`; completion also accepts `processing` and `ready` as a no-op) |
+| INVALID_PART_NUMBER | 400 | `partNumber` outside 1 to `totalParts` |
+| INVALID_UPLOAD_PARTS | 400 | The parts submitted at completion do not match what storage lists |
+| UPLOAD_SIZE_MISMATCH | 422 | The stored object size differs from `declared_size_bytes` after `CompleteMultipartUpload` |
+
+Validation failures of DTOs keep the existing `VALIDATION_ERROR` (400) of `phase-02-auth/TD-07`. Unexpected storage or queue failures are not mapped to a domain error and surface as NestJS's default 500, the same as every other unexpected error in the project today.
+
+#### Failure reasons stored in `videos.failure_reason`
+
+These are values of a column, not HTTP codes; `error` is a status of the video, not a response.
+
+| Value | Set by | Meaning |
+|-------|--------|---------|
+| upload_expired | sweep | A `draft` stayed `VIDEO_DRAFT_EXPIRY_HOURS` without a completed upload; the multipart upload was aborted *(per phase-03-videos/TD-06, TD-09)* |
+| upload_complete_failed | API | `CompleteMultipartUpload` failed after the video moved to `processing` *(plan-level)* |
+| upload_size_mismatch | API | The stored object size differs from the declared size *(plan-level)* |
+| unsupported_media | worker | `ffprobe` cannot read the file, or its `format_name` is outside the `mov,mp4,m4a,3gp,3g2,mj2` family; raised as `UnrecoverableError` *(per phase-03-videos/TD-05)* |
+| no_video_stream | worker | The file has no video stream; `UnrecoverableError` *(per phase-03-videos/TD-05)* |
+| content_type_mismatch | worker | `major_brand` is inconsistent with the declared content type; `UnrecoverableError` *(per phase-03-videos/TD-05)* |
+| processing_failed | worker | A transient error persisted through `VIDEO_PROCESSING_ATTEMPTS` attempts *(per phase-03-videos/TD-09)* |
+
+### Events/Messages
+
+#### video-processing / process-video
+
+**Payload:**
+
+```json
+{ "videoId": "uuid" }
+```
+
+`videoId` is the video's internal UUID (`videos.id`), never the `public_id`; it is also the BullMQ `jobId` *(per phase-03-videos/TD-04, TD-07)*. The queue is `video-processing` and the job name `process-video`; both names are plan-level choices.
+
+**Producer:** `VideosService` when an upload completes (`POST /videos/:publicId/upload/complete`) and the reconciliation sweep when it re-enqueues (per `phase-03-videos/TD-04`, `TD-06`)
+**Consumer:** `VideoProcessor` in the worker entrypoint `src/worker/`, started by the `video-worker` Compose service (per `phase-03-videos/TD-04`, `TD-05`)
+**Trigger:** the video has just moved `draft → processing`, or the sweep found a `processing` video with no job in the waiting, active or delayed states
+**Delivery semantics:** at-least-once (a stalled job is redelivered); the consumer is idempotent because it only applies `processing → ready | error` and does nothing when the video is no longer `processing` (per `phase-03-videos/TD-06`)
+
+**Job options** *(per phase-03-videos/TD-04, TD-09)*: `jobId` = `videoId`; `attempts` = `VIDEO_PROCESSING_ATTEMPTS` (3); `backoff` = `{ type: 'exponential', delay: VIDEO_PROCESSING_BACKOFF_MS }` (30,000 ms, so 30 s and then 60 s); `removeOnComplete: true`; `removeOnFail: { count: 1000 }`. Worker `concurrency` = `VIDEO_WORKER_CONCURRENCY` (1). A job that cannot succeed (`unsupported_media`, `no_video_stream`, `content_type_mismatch`) throws `UnrecoverableError` and moves to the failed set after one attempt.
+
+**Outcomes the processor applies:**
+
+| Outcome | Database effect |
+|---------|-----------------|
+| `ffprobe` and thumbnail succeed | `processing → ready`; sets `duration_seconds`, `width`, `height`, `video_codec`, `metadata`, `thumbnail_key` |
+| `UnrecoverableError` | `processing → error` with the matching `failure_reason` |
+| Attempts exhausted on a transient error (the worker `failed` event with no attempts left) | `processing → error` with `processing_failed` |
+
+#### Reconciliation sweep (scheduled task, not a queue message)
+
+Runs in the worker process every `VIDEO_RECONCILE_INTERVAL_SECONDS` (300) with an in-process timer, so no scheduler dependency is added (plan-level choice; several workers running it at once is harmless because every transition is guarded and a duplicate enqueue with the same `jobId` is a no-op while the job waits). Two duties *(per phase-03-videos/TD-06, TD-09)*:
+
+- **Expired drafts:** a `draft` older than `VIDEO_DRAFT_EXPIRY_HOURS` (24) gets `AbortMultipartUpload` and moves to `error` with `upload_expired`.
+- **Stuck `processing`:** a `processing` video with no job in the waiting, active or delayed states has any retained completed or failed job with its id removed, and is enqueued again.
+
+---
+
+<!-- phase-a-complete -->
+
+## Dependency Map
+
+<!-- Dep Map will be written in Phase B -->
+
+---
+
+## Deliverables
+
+<!-- Deliverables will be written in Phase B -->
