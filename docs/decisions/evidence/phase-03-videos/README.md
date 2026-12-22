@@ -52,6 +52,7 @@ Run on 2026-12-21 in `node:25.6.0-slim` (the same Node as `nestjs-project/Docker
 ```bash
 docker network create spike-net
 docker run -d --name spike-redis --network spike-net redis:7-alpine redis-server --maxmemory-policy noeviction --appendonly yes
+docker run -d --name spike-pg    --network spike-net -e POSTGRES_PASSWORD=spike postgres:17
 docker run -d --name spike-silo  --network spike-net -p 19000:9000 -e MINIO_ROOT_USER=spikeadmin -e MINIO_ROOT_PASSWORD=spikeadmin123 pgsty/silo:RELEASE.2026-12-16T00-00-00Z server /data
 docker run -it --rm --network spike-net -v "$PWD":/src-js node:25.6.0-slim sh -c "mkdir /work && cp /src-js/*.js /work && cd /work && npm init -y && npm i bullmq@6.9.0 ioredis @nestjs/bullmq@11.0.5 @nestjs/common@11.1.16 @nestjs/core@11.1.16 reflect-metadata rxjs @aws-sdk/client-s3 @aws-sdk/s3-request-presigner && node module_load_spike.js && node bullmq_spike.js && node aws_sdk_v3_spike.js"
 ```
@@ -61,3 +62,15 @@ Installed versions: `bullmq` 6.9.0, `@nestjs/bullmq` 11.0.5 (CommonJS), `ioredis
 ## Bucket and CORS bootstrap (`bucket_bootstrap.sh`)
 
 `mcli --help` in `pgsty/silo:RELEASE.2026-12-16T00-00-00Z` lists `cors` (`set`, `get`, `remove`), `mb`, `alias` and `ready`. The script was run twice inside the storage container: both runs exited 0 and `mcli cors get` returned the configured rule. Note: with `--ignore-existing` the second run still prints "Bucket created successfully"; only the exit code is reliable. The `-` argument reads the CORS XML from stdin. Only the `localhost:3001` origin was used; the real origin comes from configuration.
+
+## BullMQ backends: Redis vs PostgreSQL (`bullmq_spike.js`, `bullmq_results_*.txt`)
+
+`bullmq_spike.js` takes `BACKEND=redis` (default) or `BACKEND=pg`. The PostgreSQL run uses `createPostgresBackend` and `runMigrations` from `bullmq` 6.9.0 against `postgres:17` (17.12) with the `pg` package; the Redis run uses the `redis:7-alpine` container above. The two result files are the captured output (2026-12-22).
+
+Both backends gave the same result for: re-adding a `jobId` that is retained as completed (ignored) or failed (ignored), `removeOnComplete: true` (re-add runs again), `job.remove()` then re-add (runs again), a duplicate add while waiting (first payload kept), `UnrecoverableError` (one attempt), default worker options, and a 7 s job with a 3 s lock and a free event loop (completes, no stalled event). They differed only in the last check: a 6 s job that blocks the event loop with a 2 s lock raised a `stalled` event on Redis (job not completed) and completed without a `stalled` event on PostgreSQL.
+
+```bash
+docker run -d --name spike-pg --network spike-net -e POSTGRES_PASSWORD=spike postgres:17
+docker exec -e BACKEND=pg    spike-node sh -c "cd /work && npm i pg && node bullmq_spike.js"
+docker exec -e BACKEND=redis spike-node sh -c "cd /work && node bullmq_spike.js"
+```

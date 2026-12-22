@@ -1,0 +1,14 @@
+BACKEND = redis
+A1 job vid-1 state after processing (default retention)        "completed"
+A2 re-add same jobId after COMPLETED retained -> new job created? {"sameId":true,"data":{"v":1},"counts":{"waiting":0,"completed":1,"failed":0}}
+B1 vid-2 state after UnrecoverableError, attempts=3            "failed"
+B2 attemptsMade for unrecoverable job                          1
+B3 re-add after FAILED retained -> counts                      {"waiting":0,"completed":0,"failed":1}
+C1 completed job with removeOnComplete=true still exists?      false
+C2 runs after re-add with same jobId (expect 2)                2
+D1 two adds same jobId while waiting -> counts                 {"waiting":1,"active":0}
+D2 stored payload is the FIRST one                             {"n":1}
+E1 remove() then re-add -> completed count (expect 1, processed again) 1
+F1 Worker defaults                                             {"lockDuration":30000,"stalledInterval":30000,"maxStalledCount":1,"concurrency":1,"lockRenewTime":15000}
+G1 7s job, lockDuration=3s, event-loop free: state / stalled events {"state":"completed","stalled":0}
+H1 6s BLOCKING job, lockDuration=2s: state / stalled / failed events {"state":"active","stalled":1,"failed":0}
