@@ -4,12 +4,21 @@ name: phase-03-videos
 status: dirty
 issue_count: 8
 sources_mtime:
-  docs/phases/phase-03-videos/context.md: "2026-12-22T11:12:01-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:10:05-03:00"
+  docs/phases/phase-03-videos/context.md: "2026-12-22T11:32:22-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:32:22-03:00"
 issues:
   - id: IC-1
     status: open
-    summary: "TD-04 jobId dedupe vs TD-06 reconciliation re-enqueue is unspecified"
+    summary: "Re-enqueue with the same jobId is ignored while the old job is retained"
+  - id: IC-2
+    status: open
+    summary: "TD-09 adds draft -> error (upload_expired), missing from TD-06 transitions"
+  - id: IC-3
+    status: open
+    summary: "TD-05 says "worker Dockerfile"; TD-11 decides one shared dev image"
+  - id: IC-4
+    status: open
+    summary: "TD-10 claims no admin rights but the app uses the root storage credentials"
   - id: AMB-1
     status: open
     summary: "10GB unit, accepted formats and who may upload are absent from context.md"
@@ -23,14 +32,17 @@ issues:
     status: open
     summary: "Who may stream, download and read video status is undefined"
   - id: MD-1
-    status: open
+    status: resolved
     summary: "Policy values not fixed: part size, URL TTLs, draft expiry, retries"
+    resolved_by: phase-03-videos/TD-09
   - id: MD-2
-    status: open
+    status: resolved
     summary: "Bucket and CORS bootstrap mechanism is not decided"
+    resolved_by: phase-03-videos/TD-10
   - id: MD-3
-    status: open
+    status: resolved
     summary: "Test layers for queue/worker/FFmpeg and where they run are undecided"
+    resolved_by: phase-03-videos/TD-11
 ---
 
 # phase-03-videos — Validation
@@ -39,7 +51,10 @@ issues:
 
 ### Inconsistencies
 
-- **IC-1** — `phase-03-videos/TD-04` chooses a deterministic `jobId` so that enqueuing the same video twice is a no-op, and `phase-03-videos/TD-06` relies on a reconciliation sweep that re-enqueues videos stuck in `processing`. BullMQ keeps finished jobs by default ("kept forever" unless `removeOnComplete` / `removeOnFail` is set, per the BullMQ production guide), and an `add` with a `jobId` that already exists is expected to be ignored; if so, a retained completed or failed job with the same id would silently block the re-enqueue and the video would stay in `processing`. Neither TD says which way it goes. This behavior was not tested in this repository and `plan-resolve` must confirm it against the BullMQ documentation. Explicit choice: fix the re-enqueue contract in a Revision on TD-04 or TD-06: (a) remove the previous job before re-adding; (b) make the job id carry a generation suffix with the video id as stable prefix; (c) set `removeOnComplete` / `removeOnFail` and keep failure history only in the database (error reason on the video row).
+- **IC-1** — `phase-03-videos/TD-04` chooses a deterministic `jobId` so that enqueuing the same video twice is a no-op, and `phase-03-videos/TD-06` relies on a reconciliation sweep that re-enqueues videos stuck in `processing`. Measured on 2026-12-21 (BullMQ 6.9.0, Redis 7; `docs/decisions/evidence/phase-03-videos/bullmq_spike.js`): with default retention, adding a job with the `jobId` of a retained **completed** job creates nothing (the stored payload stays the old one), and the same happens for a retained **failed** job; with `removeOnComplete: true` the same `jobId` can be added and runs again; calling `job.remove()` and then adding again also works. So as the TDs stand, a video left in `processing` with a retained job would never be re-enqueued. Explicit choice: record in a Revision on `TD-04` and `TD-06` that the queue uses `removeOnComplete: true` and a bounded `removeOnFail`, that failure history lives in the database (error reason on the video row), and that the sweep removes any remaining job with that id before re-adding.
+- **IC-2** — `phase-03-videos/TD-06` defines the statuses and says the worker sets `ready` or `error` only from `processing`, with the transitions `draft -> processing -> ready | error`. `phase-03-videos/TD-09` (decided afterwards) says an expired draft is moved to `error` with the reason `upload_expired`, which is a `draft -> error` transition performed by the sweep, not by the worker, and TD-06 also does not say where the failure reason is stored. Explicit choice: add a Revision on `TD-06` listing every allowed transition (including `draft -> error` for `upload_expired`, and who performs each) and stating that the failure reason is a column on the video row.
+- **IC-3** — `phase-03-videos/TD-05` ends with "Pin the FFmpeg source ... in the worker Dockerfile" and describes the worker as running from an image that has the `ffmpeg` package, while `phase-03-videos/TD-11` decides that API, worker and tests share the single dev image (`nestjs-project/Dockerfile.dev`), so there is no separate worker Dockerfile. Explicit choice: add a Revision on `TD-05` that the FFmpeg package is installed and pinned in `Dockerfile.dev` and that the worker Compose service reuses that image with its own command.
+- **IC-4** — `phase-03-videos/TD-10` argues for the one-shot bootstrap because "the application never needs bucket-administration rights", but its key table says `STORAGE_ACCESS_KEY` / `STORAGE_SECRET_KEY` are "also the root credentials of the local server", and an application using the root credentials can administer buckets. Explicit choice: (a) accept root credentials in local development and rewrite the TD-10 claim accordingly (production uses its own IAM); or (b) have `storage-init` create a restricted storage user for the application (more commands in the bootstrap, not verified in this research).
 
 ### Ambiguities
 
@@ -50,9 +65,7 @@ issues:
 
 ### Missing Decisions
 
-- **MD-1** — The decided TDs name several tunable policies but give no values: multipart part size, lifetime of presigned part, stream and download URLs, how long a draft may stay without a completed upload before it is aborted, reconciliation sweep interval, job attempts and backoff, worker concurrency. The Technical Specifications (API Contracts, Events/Messages, Error Catalog) cannot be written without them. Explicit choice: run `/plan-resolve phase-03-videos` to fix the values; the decisions doc suggests 64 MiB for the part size (150 parts at the 10 GB limit).
-- **MD-2** — `TD-03` says bucket creation and CORS "belong to environment bootstrap" but not how. The two realistic mechanisms differ in files touched (a one-shot Compose service using the storage image's `mcli`, versus code that runs at API or worker startup) and both need env keys validated in `env.validation.ts` and listed in `.env.example` and `compose.yaml`, and the CORS allowed origin has to be fixed. Explicit choice: decide the mechanism and the CORS origin source in a Revision on `TD-03`.
-- **MD-3** — `## Testing Requirements` has no artifact type for queue processors, workers or FFmpeg, and its storage row only says "real capture service or local adapter". `TD-05` puts FFmpeg in "the worker Dockerfile", while the API dev image (`nestjs-project/Dockerfile.dev`) installs only `procps` and `curl`, so a processor test that runs `ffprobe` cannot run where `npm test` runs today. Explicit choice: decide (a) FFmpeg also in the dev image (one image for API, worker and tests) or (b) worker tests run in the worker container; and where fixture videos come from (generated with FFmpeg in test setup, or small committed files). Run `/research` for a TD, or settle it inline in `/plan-resolve`.
+_None._
 
 ### Dependency Gaps
 
@@ -72,4 +85,6 @@ _None._ `## UI Inventory` is absent (no UI scope), so Check 7 does not apply.
 
 ## Resolved Issues
 
-_No issues resolved yet._
+- **MD-1** _(resolved_by phase-03-videos/TD-09)_ — Policy values not fixed: part size, URL TTLs, draft expiry, retries.
+- **MD-2** _(resolved_by phase-03-videos/TD-10)_ — Bucket and CORS bootstrap mechanism is not decided.
+- **MD-3** _(resolved_by phase-03-videos/TD-11)_ — Test layers for queue/worker/FFmpeg and where they run are undecided.

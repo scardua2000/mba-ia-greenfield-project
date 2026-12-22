@@ -3,7 +3,7 @@ kind: phase
 name: phase-03-videos
 sources_mtime:
   docs/project-plan.md: "2026-12-21T13:56:48-03:00"
-  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:10:05-03:00"
+  docs/decisions/technical-decisions-phase-03-videos.md: "2026-12-22T11:32:22-03:00"
   docs/decisions/technical-decisions-openapi-docs-nestjs.md: "2026-12-21T14:01:08-03:00"
   docs/phases/phase-01-configuracao-base/context.md: "2026-12-21T14:01:08-03:00"
   docs/phases/phase-02-auth/context.md: "2026-12-21T14:01:08-03:00"
@@ -48,7 +48,7 @@ sources_mtime:
 
 ## Decisions Index
 
-_(one row per TD of this slice; every decision was made on 2026-12-21)_
+_(one row per TD of this slice)_
 
 | Ref | Source | Scope | Topic | Status | Decision | Libraries |
 |-----|--------|-------|-------|--------|----------|-----------|
@@ -60,6 +60,9 @@ _(one row per TD of this slice; every decision was made on 2026-12-21)_
 | phase-03-videos/TD-06 | phase | Backend | Status Lifecycle, Upload Completion and Failure Handling | decided | A | — |
 | phase-03-videos/TD-07 | phase | Cross-layer | Unique Video URL Identifier | decided | A | — |
 | phase-03-videos/TD-08 | phase | Cross-layer | Streaming and Download Delivery | decided | A | — |
+| phase-03-videos/TD-09 | phase | Backend | Operational Policy Values (sizes, TTLs, expiry, retries) | decided | A | — |
+| phase-03-videos/TD-10 | phase | Backend | Bucket/CORS Bootstrap and Canonical Env Keys | decided | A | — |
+| phase-03-videos/TD-11 | phase | Backend | Test Strategy for Queue, Worker, Storage and FFmpeg | decided | A | — |
 
 _Source files:_
 
@@ -69,15 +72,15 @@ _Source files:_
 
 | Capability (from project-plan.md) | Covered by |
 |-----------------------------------|------------|
-| Serviço de armazenamento de arquivos (vídeos e thumbnails) | phase-03-videos/TD-01 |
-| Serviço de processamento em segundo plano (filas) | phase-03-videos/TD-04 |
-| Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance | phase-03-videos/TD-02 |
-| Pré-cadastro automático do vídeo como rascunho ao iniciar o upload | phase-03-videos/TD-06 |
-| Processamento automático do vídeo após upload (extração de duração e metadados) | phase-03-videos/TD-05, phase-03-videos/TD-06 |
-| Geração automática de thumbnail a partir de um frame do vídeo | phase-03-videos/TD-05 |
+| Serviço de armazenamento de arquivos (vídeos e thumbnails) | phase-03-videos/TD-01, phase-03-videos/TD-10 |
+| Serviço de processamento em segundo plano (filas) | phase-03-videos/TD-04, phase-03-videos/TD-10, phase-03-videos/TD-11 |
+| Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance | phase-03-videos/TD-02, phase-03-videos/TD-09, phase-03-videos/TD-10, phase-03-videos/TD-11 |
+| Pré-cadastro automático do vídeo como rascunho ao iniciar o upload | phase-03-videos/TD-06, phase-03-videos/TD-09 |
+| Processamento automático do vídeo após upload (extração de duração e metadados) | phase-03-videos/TD-05, phase-03-videos/TD-06, phase-03-videos/TD-09, phase-03-videos/TD-11 |
+| Geração automática de thumbnail a partir de um frame do vídeo | phase-03-videos/TD-05, phase-03-videos/TD-11 |
 | URL única por vídeo, sem conflito com outros vídeos | phase-03-videos/TD-07 |
-| Reprodução via streaming (sem necessidade de download completo) | phase-03-videos/TD-03, phase-03-videos/TD-08 |
-| Download do vídeo pelo usuário | phase-03-videos/TD-08 |
+| Reprodução via streaming (sem necessidade de download completo) | phase-03-videos/TD-03, phase-03-videos/TD-08, phase-03-videos/TD-09 |
+| Download do vídeo pelo usuário | phase-03-videos/TD-08, phase-03-videos/TD-09 |
 
 ## Decisions Detail
 
@@ -121,6 +124,21 @@ _(current-phase TDs only)_
 ### phase-03-videos/TD-08
 
 **Recommendation:** Presigned GET URL returned in a JSON body (not a redirect) — it keeps bytes off the API, matches what the spike verified, and avoids depending on redirect semantics that were not tested. Exposure of the stream endpoint for non-`ready` or non-public videos is a Phase 04 concern (visibility); this phase serves only `ready` videos.
+**Libraries:** —
+
+### phase-03-videos/TD-09
+
+**Recommendation:** Suggested values, every one overridable by environment — the values keep the 10 GB ceiling well inside the S3 limits, keep URL exposure short, and match what the spike measured for the worker; all of them are overridable, so tuning later is a configuration change.
+**Libraries:** —
+
+### phase-03-videos/TD-10
+
+**Recommendation:** One-shot `storage-init` service in `compose.yaml` — it keeps administrative storage rights out of the application, it was verified to be idempotent, and it makes the bucket and CORS part of the same Compose graph the tests use. The Redis service sets `maxmemory-policy noeviction` and AOF persistence, as the BullMQ production guide requires (https://docs.bullmq.io/guide/going-to-production).
+**Libraries:** —
+
+### phase-03-videos/TD-11
+
+**Recommendation:** FFmpeg in the dev image, shared by API, worker and tests; fixtures generated at setup — it is the only option that keeps a single test entry point while using the real infrastructure; the image size cost is accepted.
 **Libraries:** —
 
 ## Inherited Decisions Detail

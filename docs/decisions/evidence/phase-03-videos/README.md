@@ -44,3 +44,20 @@ docker run --rm --entrypoint sh -v "$PWD":/spike jrottenberg/ffmpeg:7-alpine -c 
 ```
 
 Result (2026-12-21): MP4 -> `format_name=mov,mp4,m4a,3gp,3g2,mj2`, `major_brand=isom`; MOV (H.264) and MOV (HEVC) -> same `format_name`, `major_brand=qt  `.
+
+## BullMQ, module loading and AWS SDK v3 (`bullmq_spike.js`, `module_load_spike.js`, `aws_sdk_v3_spike.js`)
+
+Run on 2026-12-21 in `node:25.6.0-slim` (the same Node as `nestjs-project/Dockerfile.dev`) with `redis:7-alpine` (`--maxmemory-policy noeviction --appendonly yes`) and the `pgsty/silo` container from above, on one Docker network.
+
+```bash
+docker network create spike-net
+docker run -d --name spike-redis --network spike-net redis:7-alpine redis-server --maxmemory-policy noeviction --appendonly yes
+docker run -d --name spike-silo  --network spike-net -p 19000:9000 -e MINIO_ROOT_USER=spikeadmin -e MINIO_ROOT_PASSWORD=spikeadmin123 pgsty/silo:RELEASE.2026-12-16T00-00-00Z server /data
+docker run -it --rm --network spike-net -v "$PWD":/src-js node:25.6.0-slim sh -c "mkdir /work && cp /src-js/*.js /work && cd /work && npm init -y && npm i bullmq@6.9.0 ioredis @nestjs/bullmq@11.0.5 @nestjs/common@11.1.16 @nestjs/core@11.1.16 reflect-metadata rxjs @aws-sdk/client-s3 @aws-sdk/s3-request-presigner && node module_load_spike.js && node bullmq_spike.js && node aws_sdk_v3_spike.js"
+```
+
+Installed versions: `bullmq` 6.9.0, `@nestjs/bullmq` 11.0.5 (CommonJS), `ioredis` 6.2.0, `@aws-sdk/client-s3` and `@aws-sdk/s3-request-presigner` 3.1195.0.
+
+## Bucket and CORS bootstrap (`bucket_bootstrap.sh`)
+
+`mcli --help` in `pgsty/silo:RELEASE.2026-12-16T00-00-00Z` lists `cors` (`set`, `get`, `remove`), `mb`, `alias` and `ready`. The script was run twice inside the storage container: both runs exited 0 and `mcli cors get` returned the configured rule. Note: with `--ignore-existing` the second run still prints "Bucket created successfully"; only the exit code is reliable. The `-` argument reads the CORS XML from stdin. Only the `localhost:3001` origin was used; the real origin comes from configuration.

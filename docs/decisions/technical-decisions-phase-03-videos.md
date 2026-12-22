@@ -341,6 +341,117 @@ Sources: https://registry.npmjs.org/bullmq/latest, https://registry.npmjs.org/@n
 
 ---
 
+## TD-09: Operational Policy Values (size, part size, URL lifetimes, expiry, retries)
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance; Pré-cadastro automático do vídeo como rascunho ao iniciar o upload; Processamento automático do vídeo após upload (extração de duração e metadados); Reprodução via streaming (sem necessidade de download completo); Download do vídeo pelo usuário
+
+**Context:** TD-02, TD-04, TD-06 and TD-08 name tunable policies but give no values, and the API Contracts, Events/Messages and Error Catalog cannot be written without them (validation issue MD-1). The values are cross-component: each one is read by the API, by the worker or by both, and each one is an environment key validated in `env.validation.ts` and listed in `.env.example` and `compose.yaml`.
+
+**Facts verified (spike `bullmq_spike.js`, BullMQ 6.9.0 on Redis 7, 2026-12-21):** BullMQ worker defaults are `lockDuration` 30,000 ms, `stalledInterval` 30,000 ms, `maxStalledCount` 1, `concurrency` 1, lock renewed every 15,000 ms. A 7-second job with `lockDuration` 3,000 ms and a free event loop completed with no stalled event; a 6-second job that blocked the event loop with `lockDuration` 2,000 ms raised a stalled event and was never completed (lock lost). Adding a job whose `jobId` already exists while it is waiting leaves one job holding the first payload. The 10 GB limit is 10,000,000,000 bytes; at 64 MiB per part that is 150 parts, and at 16 MiB it would be 597 parts, both under the 10,000-part limit.
+
+**Options:**
+
+### Option A: Suggested values, every one overridable by environment
+- Maximum size 10,000,000,000 bytes; part size 64 MiB (67,108,864 bytes); presigned part URL valid 15 minutes; stream URL valid 1 hour; download URL valid 15 minutes; a draft with no completed upload expires after 24 hours; reconciliation sweep every 5 minutes; 3 processing attempts with exponential backoff and a 30 s base delay; worker concurrency 1.
+- **Pros:** Short-lived upload and download URLs limit the damage of a leaked link; 150 parts keep the number of presign calls low; a single concurrent job per worker bounds CPU and disk pressure, and more workers can be added later.
+- **Cons:** A viewer who pauses a stream for more than an hour needs a new URL; concurrency 1 serializes processing per worker container.
+
+### Option B: Smaller parts (16 MiB)
+- Same as A but 16 MiB parts (597 parts at the limit).
+- **Pros:** Less data re-sent when one part fails.
+- **Cons:** About four times as many presign requests and PUTs per upload.
+
+### Option C: Longer lifetimes
+- Draft expiry 7 days and stream URL 6 hours, rest as A.
+- **Pros:** Fewer renewals.
+- **Cons:** Longer exposure of a leaked URL and longer-lived dangling multipart uploads in storage.
+
+**Rules that follow from the values:**
+
+- **Expired draft:** the sweep calls `AbortMultipartUpload` and moves the video to `error` with the reason `upload_expired` (user decision, 2026-12-21); the row is kept and no new status is introduced.
+- **Stuck `processing`:** the sweep re-enqueues a video in `processing` whose job is not found in the queue in any state; no age threshold is used because a duplicate enqueue with the same `jobId` is a no-op while the job is waiting (measured), so racing the original enqueue is harmless. If the previous job is still retained (failed), the sweep removes it first (see the revision on TD-04).
+- **Job retention (assistant proposal, not asked):** `removeOnComplete` true and `removeOnFail` bounded by a count; 1,000 is the initial value and is adjustable.
+- **Blocking work:** the worker must not run CPU-bound code in the Node event loop; FFmpeg runs as a child process (TD-05), because the spike showed a blocked loop loses the job lock.
+
+**Recommendation:** **Option A** — the values keep the 10 GB ceiling well inside the S3 limits, keep URL exposure short, and match what the spike measured for the worker; all of them are overridable, so tuning later is a configuration change.
+
+**Decision:** A (suggested values, every one overridable by environment)
+
+---
+
+## TD-10: Bucket and CORS Bootstrap, and the Canonical Storage/Queue Environment Keys
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: Serviço de armazenamento de arquivos (vídeos e thumbnails); Serviço de processamento em segundo plano (filas); Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance
+
+**Context:** TD-03 says bucket creation and CORS "belong to environment bootstrap" without saying how (validation issue MD-2). The mechanism fixes which files change and which environment keys exist, and the key set is a cross-component contract (Joi schema + `compose.yaml` + `.env.example`).
+
+**Facts verified (spike `bucket_bootstrap.sh`, `pgsty/silo:RELEASE.2026-12-16T00-00-00Z`, 2026-12-21):** the image includes the `mcli` client with `alias`, `mb`, `cors set/get/remove` and `ready`; a sequence of `mcli alias set`, `mcli mb --ignore-existing`, `mcli cors set <alias>/<bucket> -` (XML on stdin) and `mcli cors get` ran twice with exit code 0 and returned the configured rule. The default image tag has `sh` (the script ran through `sh -c`); a `-distroless` variant is also published, was not tested, and is not expected to have a shell, so the default tag is the one to use. The CORS default differs between storage servers (TD-01), so the rule is always set explicitly. The upstream MinIO documentation lists `PutBucketCors` / `DeleteBucketCors` as unsupported and says CORS is enabled by default on all buckets for all HTTP verbs (https://minio.community/community/minio-object-store/reference/s3-api-compatibility.html, read 2026-12-22); the `silo` fork accepted and applied a bucket CORS rule in the spike, so this bootstrap relies on behavior of the fork that upstream MinIO does not document.
+
+**Options:**
+
+### Option A: One-shot `storage-init` service in `compose.yaml`
+- A Compose service built from the same storage image runs the `mcli` sequence and exits; the API and the worker declare `depends_on: storage-init: condition: service_completed_successfully`. The CORS allowed origin comes from an environment variable.
+- **Pros:** The application never needs bucket-administration rights; the bootstrap is idempotent and visible in the Compose graph; it works the same in tests and dev.
+- **Cons:** One more Compose service; a production S3 deployment would create the bucket and CORS with its own tooling instead.
+
+### Option B: Application code creates the bucket and CORS at startup
+- The API and the worker call `CreateBucket` / `PutBucketCors` through the AWS SDK on boot.
+- **Pros:** No extra service.
+- **Cons:** Every start touches storage, the application credentials need bucket-administration rights, and API and worker race on the same call.
+
+**Canonical environment keys (the cross-component contract; Compose service names are fixed by the plan):**
+
+| Key | Meaning |
+|---|---|
+| `STORAGE_ENDPOINT` | Storage URL as seen from inside Compose (server-side calls) |
+| `STORAGE_PUBLIC_ENDPOINT` | Storage URL as seen by the browser (signing of presigned URLs) |
+| `STORAGE_REGION` | S3 region string (`us-east-1`) |
+| `STORAGE_BUCKET` | Bucket name (`videos`) |
+| `STORAGE_ACCESS_KEY`, `STORAGE_SECRET_KEY` | Storage credentials (also the root credentials of the local server) |
+| `STORAGE_CORS_ORIGIN` | Browser origin allowed by the bucket CORS rule |
+| `REDIS_HOST`, `REDIS_PORT` | Queue connection (service name as host, never `localhost`) |
+| `VIDEO_MAX_SIZE_BYTES`, `VIDEO_PART_SIZE_BYTES`, `VIDEO_PART_URL_TTL_SECONDS`, `VIDEO_STREAM_URL_TTL_SECONDS`, `VIDEO_DOWNLOAD_URL_TTL_SECONDS`, `VIDEO_DRAFT_EXPIRY_HOURS`, `VIDEO_RECONCILE_INTERVAL_SECONDS`, `VIDEO_PROCESSING_ATTEMPTS`, `VIDEO_PROCESSING_BACKOFF_MS`, `VIDEO_WORKER_CONCURRENCY` | Policy values of TD-09 |
+
+**Recommendation:** **Option A** — it keeps administrative storage rights out of the application, it was verified to be idempotent, and it makes the bucket and CORS part of the same Compose graph the tests use. The Redis service sets `maxmemory-policy noeviction` and AOF persistence, as the BullMQ production guide requires (https://docs.bullmq.io/guide/going-to-production).
+
+**Decision:** A (one-shot `storage-init` service in `compose.yaml`)
+
+---
+
+## TD-11: Test Strategy for Queue, Worker, Storage and FFmpeg
+
+**Scope:** Backend
+
+**Capability:** Transversal — covers: Serviço de processamento em segundo plano (filas); Processamento automático do vídeo após upload (extração de duração e metadados); Geração automática de thumbnail a partir de um frame do vídeo; Upload de vídeos com suporte a arquivos de até 10GB sem impacto na performance
+
+**Context:** `## Testing Requirements` has no artifact type for queue processors, workers or FFmpeg, and `nestjs-project/Dockerfile.dev` installs only `procps` and `curl`, so a processor test that runs `ffprobe` cannot run where `npm test` runs today (validation issue MD-3). The challenge requires that queue, worker and storage be exercised by the tests against the real Compose infrastructure, not simulated.
+
+**Facts verified:** the current API dev image is 386 MB; the spike image `node:25.6.0-slim` plus the Debian `ffmpeg` package was 976 MB (FFmpeg 5.1.9), so FFmpeg adds roughly 590 MB (indicative, two different builds on this machine). The spike generated MP4 and MOV test files of a few seconds with FFmpeg's `lavfi` sources (`format_probe.sh`), so fixtures do not need committed binaries.
+
+**Options:**
+
+### Option A: FFmpeg in the dev image; API, worker and tests share it; fixtures generated at test setup
+- `Dockerfile.dev` installs `ffmpeg`; the API container, the worker container and `npm test` all run on that image. Redis and the storage server are real Compose services. Fixture videos (MP4, MOV, and an invalid file) are generated with FFmpeg in the test setup.
+- **Pros:** One environment for everything; the processor is tested with the real `ffprobe`, Redis and storage, as the challenge requires; no binaries in git.
+- **Cons:** A larger dev image; every container pays for FFmpeg even if it never uses it.
+
+### Option B: Separate worker image; worker tests run in their own container
+- The API image stays small; a second image with FFmpeg runs the worker and its tests.
+- **Pros:** Smaller API image.
+- **Cons:** Two test commands and two environments, and the Phase 02 convention of one `docker compose exec nestjs-api npm test` is lost.
+
+**Layers per artifact (from `testing-guide-nestjs-project`, applied to the new artifacts):** entity `Video` — integration; storage service — integration against the real storage; queue producer and processor — integration with real Redis, real storage and real `ffprobe`; services with branching (status machine) — unit for the branches plus integration for the database contract; controllers and DTOs — e2e only; module — compilation unit test.
+
+**Recommendation:** **Option A** — it is the only option that keeps a single test entry point while using the real infrastructure; the image size cost is accepted.
+
+**Decision:** A (FFmpeg in the dev image, shared by API, worker and tests; fixtures generated at setup)
+
+---
+
 ## Decisions Summary
 
 | ID | Scope | Decision | Recommendation | Choice |
@@ -353,6 +464,9 @@ Sources: https://registry.npmjs.org/bullmq/latest, https://registry.npmjs.org/@n
 | TD-06 | Backend | Status lifecycle, completion and failure handling | **A (explicit state machine, guarded transitions, idempotent enqueue, reconciliation)** | **A (explicit status machine, guarded transitions, idempotent enqueue, reconciliation)** |
 | TD-07 | Cross-layer | Unique video URL identifier | **A (short random `public_id`, unique index, retry on conflict)** | **A (short random `public_id`, unique index, retry on conflict)** |
 | TD-08 | Cross-layer | Streaming and download delivery | **A (presigned GET URL returned as JSON; download via content-disposition)** | **A (presigned GET URL returned as JSON; download via content-disposition)** |
+| TD-09 | Backend | Operational policy values | **A (suggested values, all overridable)** | **A (suggested values, every one overridable by environment)** |
+| TD-10 | Backend | Bucket/CORS bootstrap and canonical env keys | **A (one-shot `storage-init` Compose service)** | **A (one-shot `storage-init` service in `compose.yaml`)** |
+| TD-11 | Backend | Test strategy for queue, worker, storage, FFmpeg | **A (FFmpeg in the shared dev image, fixtures generated)** | **A (FFmpeg in the dev image, shared by API, worker and tests)** |
 
 ---
 
