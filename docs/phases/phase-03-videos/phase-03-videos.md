@@ -69,6 +69,169 @@ Deliver direct-to-storage upload of videos up to 10 GB with automatic draft pre-
 
 ---
 
+### SI-03.3 — Pin the New Dependencies and Add the Storage, Queue and Video Configuration
+
+**Description:** Install the exact library versions the research validated and add the environment keys, the Joi validation and the three config namespaces (`storage`, `queue`, `videos`) that every later SI reads, following the `registerAs` pattern of Phase 01.
+
+**Technical actions:**
+
+1. Install the five libraries with exact versions inside `nestjs-api` (`npm install --save-exact`): `@aws-sdk/client-s3@3.1195.0`, `@aws-sdk/s3-request-presigner@3.1195.0`, `bullmq@6.9.0`, `@nestjs/bullmq@11.0.5` (the CommonJS release; 12.x is ESM-only and was not exercised with this backend) and `ioredis@6.2.0` (an optional peer of `bullmq`, so it must be installed explicitly) (per `phase-03-videos/TD-02`, `phase-03-videos/TD-04`). If `npm` fails with `ENOTEMPTY` on the bind mount, clear `node_modules` and rerun with `--maxsockets=2`
+2. Create `src/config/storage.config.ts` (`registerAs('storage', …)`: `endpoint`, `publicEndpoint`, `region`, `bucket`, `accessKey`, `secretKey`), `src/config/queue.config.ts` (`registerAs('queue', …)`: `host`, `port`) and `src/config/videos.config.ts` (`registerAs('videos', …)`: `maxSizeBytes`, `partSizeBytes`, `partUrlTtlSeconds`, `streamUrlTtlSeconds`, `downloadUrlTtlSeconds`, `draftExpiryHours`, `reconcileIntervalSeconds`, `processingAttempts`, `processingBackoffMs`, `workerConcurrency`, `publicRateLimitPerMinute`), each value read from the environment key of the same name with the default of the table below and converted with `parseInt` where numeric, like `database.config.ts` (per `phase-03-videos/TD-10`)
+3. Edit `src/config/env.validation.ts` — add every key of the table below to the Joi schema; `STORAGE_ENDPOINT`, `STORAGE_PUBLIC_ENDPOINT` (URIs), `STORAGE_ACCESS_KEY` and `STORAGE_SECRET_KEY` are required, `VIDEO_PART_SIZE_BYTES` has a minimum of 5,242,880 (the S3 minimum part size), and all other keys carry the default shown (per `phase-03-videos/TD-09`, `phase-03-videos/TD-10`)
+4. Edit `nestjs-project/.env.example` — add the keys not yet present (SI-03.2 added the five Compose keys) with the values of the table, so that the file lists the complete canonical set
+5. Edit `src/app.module.ts` — add `storageConfig`, `queueConfig` and `videosConfig` to the `load` array of `ConfigModule.forRoot`
+
+Canonical keys and defaults *(per phase-03-videos/TD-09, TD-10)*:
+
+| Key | Default / example | Notes |
+|-----|-------------------|-------|
+| STORAGE_ENDPOINT | `http://storage:9000` | Required; server-side calls, the Compose service name |
+| STORAGE_PUBLIC_ENDPOINT | `http://localhost:9000` | Required; used only to presign URLs the browser will call |
+| STORAGE_REGION | `us-east-1` | |
+| STORAGE_BUCKET | `videos` | |
+| STORAGE_ACCESS_KEY, STORAGE_SECRET_KEY | `streamtube` | Required; root credentials of the local storage server |
+| STORAGE_CORS_ORIGIN | `http://localhost:3001` | Read by `storage-init`; kept in the schema as part of the canonical set |
+| REDIS_HOST, REDIS_PORT | `redis`, `6379` (example); schema default `localhost`, `6379` | Same pattern as `DB_HOST` |
+| VIDEO_MAX_SIZE_BYTES | `10000000000` | 10 GB |
+| VIDEO_PART_SIZE_BYTES | `67108864` | 64 MiB; at least 5,242,880 |
+| VIDEO_PART_URL_TTL_SECONDS | `900` | |
+| VIDEO_STREAM_URL_TTL_SECONDS | `3600` | Also the lifetime of `thumbnailUrl` |
+| VIDEO_DOWNLOAD_URL_TTL_SECONDS | `900` | |
+| VIDEO_DRAFT_EXPIRY_HOURS | `24` | |
+| VIDEO_RECONCILE_INTERVAL_SECONDS | `300` | |
+| VIDEO_PROCESSING_ATTEMPTS | `3` | |
+| VIDEO_PROCESSING_BACKOFF_MS | `30000` | Exponential base delay |
+| VIDEO_WORKER_CONCURRENCY | `1` | |
+| VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE | `120` | Per client IP, public endpoints only |
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| Joi schema (new keys) | Integration: missing required keys fail the boot validation with every missing key listed, defaults are applied, a part size below 5,242,880 is rejected | `src/config/env.validation.integration-spec.ts` (extended) |
+| `videosConfig`, `storageConfig`, `queueConfig` | Unit: defaults are numbers, environment overrides are parsed | `src/config/videos.config.spec.ts` |
+
+**Dependencies:** SI-03.2 — the storage and Redis services and the Compose keys exist before the application reads them
+
+**Acceptance criteria:**
+
+- `npm ls bullmq @nestjs/bullmq ioredis @aws-sdk/client-s3 @aws-sdk/s3-request-presigner` lists exactly `6.9.0`, `11.0.5`, `6.2.0`, `3.1195.0` and `3.1195.0`, and `package.json` holds the same exact versions
+- Starting the application without `STORAGE_ACCESS_KEY` fails the configuration validation and the error names `STORAGE_ACCESS_KEY`
+- Starting with `VIDEO_PART_SIZE_BYTES=1000` fails the configuration validation
+- With only the required keys set, `videosConfig()` returns `maxSizeBytes` `10000000000`, `partSizeBytes` `67108864` and `workerConcurrency` `1`, all as numbers
+- `.env.example` contains every key of the table, and copying it to `.env` lets `docker compose up -d` and `npm test` run unchanged
+- `npm test` and `npx tsc --noEmit` pass
+
+---
+
+### SI-03.4 — Video Entity, Migration and Module Skeleton
+
+**Description:** Create the `Video` entity with the Data Model of this phase, generate the `CreateVideos` migration with the TypeORM CLI, keep the shared test cleanup working with the new foreign key, and register an empty `VideosModule` so that later SIs add providers to it.
+
+**Technical actions:**
+
+1. Create `src/videos/entities/video.entity.ts` — `@Entity('videos')` with the exported enum `VideoStatus` (`draft`, `processing`, `ready`, `error`) and the columns of `### Data Model → Video` with their exact names and types (`public_id` unique `varchar(11)`, `status` enum default `draft`, `declared_size_bytes` `bigint`, `duration_seconds` `double precision`, `metadata` `jsonb`, `@CreateDateColumn` and `@UpdateDateColumn`), a `@ManyToOne(() => Channel, (channel) => channel.videos)` with `@JoinColumn({ name: 'channel_id' })`, and `@Index(['status', 'created_at'])`. Create `src/videos/entities/bigint-number.transformer.ts` and apply it to `declared_size_bytes`, because the driver returns `bigint` as a string (per `phase-03-videos/TD-06`, `phase-03-videos/TD-07`)
+2. Edit `src/channels/entities/channel.entity.ts` — add the inverse side `@OneToMany(() => Video, (video) => video.channel) videos: Video[]`, as `.claude/rules/nestjs-entities.md` requires both sides of a relationship; it changes no column
+3. Generate the migration with `npm run migration:generate -- src/database/migrations/CreateVideos` against a database that is already migrated, review the generated SQL (enum `videos_status_enum`, table, unique index on `public_id`, index on `(status, created_at)`, foreign key to `channels`) and do not edit it by hand. Extend `src/database/migrations.integration-spec.ts`: import `CreateVideos…`, add `videos` to `MANAGED_TABLES`, drop `videos_status_enum` before the run, expect three migrations, and keep the `afterAll` that re-applies them
+4. Edit `src/test/create-test-data-source.ts` — make `cleanAllTables` delete from `videos` before `channels`, so no suite fails on the foreign key once a video exists
+5. Create `src/videos/videos.module.ts` — `VideosModule` with `imports: [TypeOrmModule.forFeature([Video])]` and `exports: [TypeOrmModule]` (per `.claude/rules/nestjs-modules.md`), and add `VideosModule` to the `imports` of `AppModule`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `Video` | Integration: unique `public_id`, `status` default `draft`, an invalid status is rejected, `declared_size_bytes` of `10000000000` round-trips as a number, nullable columns, foreign key to `channels` | `src/videos/entities/video.entity.integration-spec.ts` |
+| Migrations | Integration: the three migrations apply, `videos` and `videos_status_enum` exist, the revert removes them | `src/database/migrations.integration-spec.ts` (extended) |
+| `VideosModule` | Unit: module compiles | `src/videos/videos.module.spec.ts` |
+
+**Dependencies:** SI-03.3 — the configuration namespaces and the validated environment exist before the module is registered
+
+**Acceptance criteria:**
+
+- `npm run migration:run` creates `videos` with every column of the Data Model, the unique index on `public_id`, the index on `(status, created_at)` and the foreign key to `channels`
+- Inserting two videos with the same `public_id` fails with a unique constraint violation
+- A new video has `status` `draft`, and inserting any other status value fails in the database
+- Inserting a video with an unknown `channel_id` fails with a foreign key violation
+- `declared_size_bytes` of `10000000000` is read back as the number `10000000000`
+- `npm run migration:revert` drops `videos` and `videos_status_enum`, and `npm run migration:run` creates them again
+- `npm run migration:generate` run right after the migration produces no new schema change
+- `npm test` passes, including the suites that call `cleanAllTables` after a video was created
+
+---
+
+### SI-03.5 — Storage Module with Multipart, Presigning and Object Access
+
+**Description:** Wrap the S3 API behind a `StorageService` with two clients, one for server-side calls and one that presigns the URLs the browser will call, so that no other module touches the AWS SDK directly.
+
+**Technical actions:**
+
+1. Create `src/storage/storage.service.ts` — `StorageService` injecting `storageConfig.KEY`; build two `S3Client` instances with `forcePathStyle: true`, region and credentials from the configuration: one on `endpoint` (server-side calls) and one on `publicEndpoint` (presigning for the browser), as in `library-refs.md → @aws-sdk/client-s3` (per `phase-03-videos/TD-03`)
+2. In `StorageService`, implement the multipart operations on the internal client: `createMultipartUpload(key, contentType)` returning the `UploadId`, `listParts(key, uploadId)` that follows `IsTruncated` / `NextPartNumberMarker` until every part is read and returns `{ partNumber, sizeBytes, eTag }[]`, `completeMultipartUpload(key, uploadId, parts)`, `abortMultipartUpload(key, uploadId)` and `getObjectSize(key)` (a `HeadObject` that returns `null` when the object does not exist) (per `phase-03-videos/TD-02`)
+3. In `StorageService`, implement presigning with `getSignedUrl`: `presignUploadPart(key, uploadId, partNumber, ttlSeconds)` and `presignGet(key, ttlSeconds, options?)` on the **public** client, each returning `{ url, expiresAt }`, where `options` carries `downloadFileName` (sets `ResponseContentDisposition` to `attachment; filename="…"` and `ResponseContentType`) and the file name is cleaned of `"`, `\`, CR, LF and control characters; and `presignGetInternal(key, ttlSeconds)` on the **internal** client for the worker, because the worker runs inside Compose where the public endpoint (`localhost:9000`) is not reachable and the signature binds the host (plan-level detail that TD-05 and TD-03 imply but do not state) (per `phase-03-videos/TD-03`, `phase-03-videos/TD-05`, `phase-03-videos/TD-08`)
+4. In `StorageService`, implement `putObject(key, body, contentType)` on the internal client for the thumbnail. Create `src/storage/storage-keys.util.ts` with `sourceKey(publicId, contentType)` returning `videos/{publicId}/source.mp4` or `.mov` and `thumbnailKey(publicId)` returning `videos/{publicId}/thumb.jpg` (per `phase-03-videos/TD-03`)
+5. Create `src/storage/storage.module.ts` — provide and export `StorageService`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `StorageService` | Integration against the real storage server: a two-part multipart round trip (create, upload parts through the presigned URL, `listParts`, complete, `getObjectSize`), `abortMultipartUpload`, a ranged GET of a presigned URL, the download disposition, `putObject`, the signature rejecting another host | `src/storage/storage.service.integration-spec.ts` |
+| `sourceKey`, `thumbnailKey` | Unit: key shapes for both content types | `src/storage/storage-keys.util.spec.ts` |
+| `StorageModule` | Unit: module compiles | `src/storage/storage.module.spec.ts` |
+
+Inside the container the public endpoint (`localhost:9000`) is not reachable, so the integration test sends the part and ranged requests with `node:http` to `storage:9000` while setting the `Host` header to the signed host, exactly as the research spike did (`docs/decisions/evidence/phase-03-videos/aws_sdk_v3_spike.js`).
+
+**Dependencies:** SI-03.3 — the storage configuration namespace and the SDK packages exist; SI-03.2 provides the running storage and bucket the integration test uses
+
+**Acceptance criteria:**
+
+- A two-part upload (the first part 5 MiB, the last smaller) completes and `getObjectSize` returns the sum of both sizes
+- `listParts` after uploading both parts returns both with their sizes and `eTag`, and `abortMultipartUpload` makes the upload disappear from `ListMultipartUploads` (queried with the exact object key as `Prefix`, which the MinIO-based server requires: https://minio.community/community/minio-object-store/reference/s3-api-compatibility.html)
+- `presignUploadPart` returns a URL whose host equals `STORAGE_PUBLIC_ENDPOINT` and whose `expiresAt` is `ttlSeconds` after the call
+- A request to a URL from `presignGet` with `Range: bytes=0-9` returns `206` with a `Content-Range` header
+- A URL from `presignGet` with `downloadFileName` returns `Content-Disposition` starting with `attachment`, and a name containing `"` or a line break does not appear unescaped in the header
+- The same presigned URL sent with a different `Host` returns `403`
+- `getObjectSize` returns `null` for a key that does not exist
+- `putObject` stores a thumbnail that `getObjectSize` then finds
+- `sourceKey('abc', 'video/quicktime')` is `videos/abc/source.mov` and `thumbnailKey('abc')` is `videos/abc/thumb.jpg`
+
+---
+
+### SI-03.6 — Domain Exceptions, Public Identifier and Draft Creation
+
+**Description:** Add the video domain errors of the Error Catalog, the generator of the short public identifier, the channel lookup by user, and the service method that validates an upload request and persists the `draft` row, so the upload endpoints built next stay thin.
+
+**Technical actions:**
+
+1. Edit `src/common/exceptions/domain.exception.ts` — add eight `DomainException` subclasses with the `errorCode`, HTTP status and a fixed message as in `### Error Catalog`: `VideoNotFoundException` (`VIDEO_NOT_FOUND`, 404), `ChannelNotFoundException` (`CHANNEL_NOT_FOUND`, 404), `VideoTooLargeException` (`VIDEO_TOO_LARGE`, 413), `UnsupportedVideoFormatException` (`UNSUPPORTED_VIDEO_FORMAT`, 415), `VideoUploadNotActiveException` (`VIDEO_UPLOAD_NOT_ACTIVE`, 409), `InvalidPartNumberException` (`INVALID_PART_NUMBER`, 400), `InvalidUploadPartsException` (`INVALID_UPLOAD_PARTS`, 400) and `UploadSizeMismatchException` (`UPLOAD_SIZE_MISMATCH`, 422); the existing `DomainExceptionFilter` already maps them (per `phase-02-auth/TD-07`)
+2. Create `src/videos/public-id.util.ts` — `generatePublicId()` returns 11 characters from the 64-symbol URL-safe alphabet (`A-Z`, `a-z`, `0-9`, `-`, `_`), taking 6 bits per character from `crypto.randomBytes` so every symbol is equally likely (per `phase-03-videos/TD-07`)
+3. Edit `src/channels/channels.service.ts` — add `findByUserId(userId: string): Promise<Channel | null>` using `this.dataSource.getRepository(Channel)`, which leaves the constructor and the existing unit tests untouched
+4. Create `src/videos/videos.service.ts` — `VideosService` injecting `Repository<Video>`, `ChannelsService` and `videosConfig.KEY`. Implement `resolveChannel(userId)` (throws `ChannelNotFoundException`), `getOwnedVideoOrFail(publicId, userId)` (throws `VideoNotFoundException` for an unknown id and for a video of another channel), and `createDraft(userId, { fileName, sizeBytes, contentType })`: reject a size above `maxSizeBytes` with `VideoTooLargeException` and a content type other than `video/mp4` or `video/quicktime` with `UnsupportedVideoFormatException`; then insert the row with `status` `draft`, `title` equal to the file name without its extension (at most 255 characters), `original_filename`, `declared_size_bytes`, `content_type` and `storage_key` from `sourceKey`, retrying with a new `public_id` when the insert violates the unique index on `public_id` (`QueryFailedError` with code `23505`, the pattern of `channels.service.ts`) up to five times, then throwing a plain `Error` (per `phase-03-videos/TD-02`, `phase-03-videos/TD-07`)
+5. Edit `src/videos/videos.module.ts` — import `ChannelsModule` and `StorageModule`, add `VideosService` to `providers`
+
+**Tests:**
+
+| Artifact | Layer | Test file |
+|----------|-------|-----------|
+| `generatePublicId` | Unit: length, alphabet, no duplicate in 10,000 values | `src/videos/public-id.util.spec.ts` |
+| `VideosService` (branches) | Unit: size and format rejections, retry on a `public_id` collision, exhaustion of the retries (mock repository) | `src/videos/videos.service.spec.ts` |
+| `VideosService` (database contract) | Integration: persisted columns and defaults, title and storage key per content type, ownership lookup returns 404 for another channel | `src/videos/videos.service.integration-spec.ts` |
+| `ChannelsService.findByUserId` | Integration: finds the channel of a user and returns `null` for an unknown user | `src/channels/channels.service.integration-spec.ts` |
+
+**Dependencies:** SI-03.4 — the entity, the migration and the module exist; SI-03.5 — `sourceKey` is used to build `storage_key`
+
+**Acceptance criteria:**
+
+- `generatePublicId()` returns a string of 11 characters, every one inside the alphabet, and 10,000 consecutive calls produce no duplicate
+- `createDraft` with a size above `VIDEO_MAX_SIZE_BYTES` throws `VIDEO_TOO_LARGE` (413) and with the content type `video/avi` throws `UNSUPPORTED_VIDEO_FORMAT` (415), without inserting a row
+- `createDraft` for `holiday.2026.mp4` with `video/mp4` stores `status` `draft`, `title` `holiday.2026`, `original_filename` `holiday.2026.mp4`, the declared size and `storage_key` `videos/{publicId}/source.mp4`; for `video/quicktime` the key ends in `.mov`
+- When the first generated `public_id` already exists, `createDraft` retries and succeeds with a different one; after five collisions it throws a plain `Error`, not a domain exception
+- `getOwnedVideoOrFail` returns the video to its owner and throws `VIDEO_NOT_FOUND` for a video of another channel and for an unknown `publicId`
+- `resolveChannel` throws `CHANNEL_NOT_FOUND` for a user with no channel
+- `findByUserId` returns the channel of an existing user and `null` otherwise, and the existing `channels.service.spec.ts` still passes
+
+---
+
 ## Technical Specifications
 
 ### Data Model
@@ -97,10 +260,10 @@ Deliver direct-to-storage upload of videos up to 10 GB with automatic draft pre-
 | created_at | timestamp | not null, auto-generated | `@CreateDateColumn`; the draft expiry is measured from it *(per phase-03-videos/TD-09)* |
 | updated_at | timestamp | not null, auto-generated | `@UpdateDateColumn` |
 
-**Relations:** Video → Channel (many-to-one, owning side via `channel_id`; the `Channel` entity is not modified)
+**Relations:** Video → Channel (many-to-one, owning side via `channel_id`); Channel → Video (one-to-many, inverse side added to the `Channel` entity because the project rule `.claude/rules/nestjs-entities.md` requires both sides of every relationship; it changes no column or table)
 **Indexes:** `(public_id)` — unique; `(status, created_at)` — serves the reconciliation sweep (expired drafts, stuck `processing`) *(plan-level choice)*
 **Status transitions** *(per phase-03-videos/TD-06 revisions)*: `draft → processing` (API, one guarded `UPDATE … WHERE status = 'draft'` affecting one row); `processing → ready` and `processing → error` (worker); `draft → error` with reason `upload_expired` (sweep, after `VIDEO_DRAFT_EXPIRY_HOURS`); `processing → error` by the API when completing the multipart upload or the size check fails (plan-level extension of TD-06, which lists only the worker for this transition). Every other transition is rejected.
-**Implementation notes:** `bigint` columns arrive from the driver as strings, so `declared_size_bytes` needs a numeric transformer (10,000,000,000 is well below 2^53); the migration is generated with `npm run migration:generate`, named `CreateVideos`, and `nestjs-project/src/database/migrations.integration-spec.ts` must list `videos` among its managed tables, drop `videos_status_enum` before the run and expect three migrations.
+**Implementation notes:** `bigint` columns arrive from the driver as strings, so `declared_size_bytes` needs a numeric transformer (10,000,000,000 is well below 2^53); the migration is generated with `npm run migration:generate`, named `CreateVideos`, and `nestjs-project/src/database/migrations.integration-spec.ts` must list `videos` among its managed tables, drop `videos_status_enum` before the run and expect three migrations; `cleanAllTables` in `nestjs-project/src/test/create-test-data-source.ts` must delete `videos` before `channels`, otherwise every suite that cleans the database fails on the foreign key once a video exists.
 
 ### API Contracts
 
