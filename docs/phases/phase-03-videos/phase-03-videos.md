@@ -237,7 +237,7 @@ Inside the container the public endpoint (`localhost:9000`) is not reachable, so
 **Description:** Start an upload: validate the request, create the `draft` video, open the S3 multipart upload, persist its `UploadId` and return the handshake the client needs to send the parts.
 
 **Route:** POST /videos
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-start-upload.plan.md`
 **Authorization:** Authenticated — any user with a valid access token; the video is created in the channel of that user
 
 **Technical actions:**
@@ -275,7 +275,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 **Description:** Let the owner list the parts already stored for an upload that is still open, so a client that lost its connection resumes by sending only the missing parts.
 
 **Route:** GET /videos/:publicId/upload
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-upload-state.plan.md`
 **Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
 
 **Technical actions:**
@@ -310,7 +310,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 **Description:** Hand the owner a short-lived presigned URL for one part, so the browser sends that part's bytes straight to storage without going through the API.
 
 **Route:** GET /videos/:publicId/upload/parts/:partNumber
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-upload-part-url.plan.md`
 **Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
 
 **Technical actions:**
@@ -345,7 +345,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 **Description:** Complete the multipart upload and hand the video to the processing queue, moving it from `draft` to `processing` through one guarded transition so a repeated or concurrent request cannot complete the upload twice.
 
 **Route:** POST /videos/:publicId/upload/complete
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-complete-upload.plan.md`
 **Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
 
 **Technical actions:**
@@ -492,7 +492,7 @@ For the retry case the test sets a short backoff and two attempts through the en
 **Description:** Let the owner follow a video through `draft → processing → ready | error` and read its extracted details and thumbnail URL, without ever exposing the internal UUID or the storage keys.
 
 **Route:** GET /videos/:publicId
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-owner-details.plan.md`
 **Authorization:** Owner — the authenticated user whose channel owns the video; any other user gets `404 VIDEO_NOT_FOUND`
 
 **Technical actions:**
@@ -527,7 +527,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 **Description:** Give anyone, signed in or not, a short-lived URL from which a player reads a `ready` video with `Range` requests, so playback starts without downloading the file and no video byte passes through the API.
 
 **Route:** GET /videos/:publicId/stream
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-stream.plan.md`
 **Authorization:** Anonymous — public, no token needed; only a video in `ready` is served
 
 **Technical actions:**
@@ -562,7 +562,7 @@ The HTTP behavior (status codes, validation wiring, authentication, rate limit) 
 **Description:** Give anyone a short-lived URL that makes the browser save the original file under its original name, using the same public rules as streaming.
 
 **Route:** GET /videos/:publicId/download
-**Test Specs:** _pending /plan-test-specs_
+**Test Specs:** see `nestjs-project/specs/videos-download.plan.md`
 **Authorization:** Anonymous — public, no token needed; only a video in `ready` is served
 
 **Technical actions:**
