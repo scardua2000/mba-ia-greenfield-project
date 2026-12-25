@@ -63,7 +63,7 @@ Deliver direct-to-storage upload of videos up to 10 GB with automatic draft pre-
 - `docker compose up -d` starts `redis`, `storage`, `storage-init`, `db`, `mailpit` and `nestjs-api`; `docker compose ps -a` shows `redis` and `storage` as healthy and `storage-init` exited with code 0
 - `docker compose exec redis redis-cli config get maxmemory-policy` returns `noeviction` and `config get appendonly` returns `yes`
 - `curl -s -o /dev/null -w "%{http_code}" http://localhost:9000/minio/health/live` run on the host returns `200`
-- `docker compose exec storage mcli ls local` lists the bucket named in `STORAGE_BUCKET`, and `docker compose exec storage mcli cors get local/videos` shows the rule with the origin from `STORAGE_CORS_ORIGIN`, the methods `PUT`, `GET`, `HEAD` and `ExposeHeader` `ETag`
+- `docker compose exec storage sh -c 'mcli alias set local http://localhost:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" && mcli ls local && mcli cors get local/videos'` lists the bucket named in `STORAGE_BUCKET` and shows the rule with the origin from `STORAGE_CORS_ORIGIN`, the methods `PUT`, `GET`, `HEAD` and `ExposeHeader` `ETag` (the `mcli` inside the `storage` container has no alias configured, so the check sets one first; the `storage-init` log shows the same rule)
 - Running `docker compose run --rm storage-init` a second time exits with code 0 and leaves the same bucket and CORS rule
 - `docker compose up -d` after deleting `redis-data` and `storage-data` (`docker compose down -v`) recreates the bucket and CORS rule without manual steps
 
