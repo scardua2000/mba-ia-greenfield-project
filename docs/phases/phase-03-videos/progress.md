@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
-**Status:** in_progress
-**SIs:** 16/19 completed
+**Status:** completed
+**SIs:** 19/19 completed
 
 ### SI-03.1 — Install a Pinned FFmpeg in the Dev Image and Normalize Line Endings
 - **Status:** completed
@@ -172,16 +172,37 @@
 - Not done here by design: the end-to-end flow with the worker running and the 10 GB script (SI-03.18) and the documentation (SI-03.19).
 
 ### SI-03.17 — OpenAPI Document, Exported Spec and Manual Request Examples
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `src/videos/videos.openapi.integration-spec.ts` (new, 23 tests), `src/openapi-export.integration-spec.ts` (two tests added: the seven paths and the request-body fields), `nestjs-project/openapi.json` (re-exported with `npm run openapi:export`), `nestjs-project/api.http` (`# VIDEOS` section, requests 10 to 16 in flow order, `@publicId` captured from the response of `startUpload`), explicit `@ApiProperty` on `CreateVideoDto`, `CompleteUploadDto` and `UploadPartDto`, and the `429` response on `POST /videos` in `videos.controller.ts`.
+  - Checked against the code, not the plan: each documented status was compared with the exceptions the service throws (`VideoUploadNotActiveException` 409, `InvalidPartNumberException` 400, `InvalidUploadPartsException` 400, `UploadSizeMismatchException` 422, `VideoNotFoundException` 404, `ChannelNotFoundException` 404, `VideoTooLargeException` 413, `UnsupportedVideoFormatException` 415), with the `@SkipThrottle()` / `@Throttle` decorators (429 is documented only on `POST /videos`, `stream` and `download`) and with `@Public()` (the two public routes have no `security`). A second `npm run openapi:export` produced a file byte-identical to the committed one.
+  - Divergence 1 (request schemas): the export runs under `ts-node`, which does not apply the `@nestjs/swagger` CLI plugin, so the request DTOs came out as empty objects (the state SI-03.6 to SI-03.10 recorded). The plan said the plugin covers them; it covers them only in the Nest build. Explicit `@ApiProperty` was added so the committed `openapi.json` carries `fileName`, `sizeBytes`, `contentType` (enum `video/mp4`, `video/quicktime`) and `parts[].partNumber` / `eTag`.
+  - Divergence 2 (429): the plan asks for every documented error response to reference `ApiErrorEnvelope`. The throttler's `429` does not go through the project's filters (recorded in SI-03.15), so it is documented with a description and no schema; the spec excludes exactly `429` from that check.
+  - `git status` shows no change under `next-frontend/`; `scripts/sync-openapi.sh` was not run.
 
 ### SI-03.18 — End-to-End Flow, Proportional Large Upload and the 10 GB Manual Script
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `test/videos.e2e-spec.ts` (5 tests), `test/videos-large-upload.e2e-spec.ts` (opt-in), `scripts/upload-10gb.sh`, `test/README.md`, `src/test/presigned-http.ts` (`sendFileRangeToPresignedUrl`, streams a file range to a presigned URL), `test/videos-e2e.helpers.ts` (shared helpers), `.env.example` (commented `RUN_LARGE_UPLOAD_TEST`).
+  - Full flow (worker running): 3 parts of 5 MiB, 5 MiB and a smaller last one, `ready` with `durationSeconds` above 0 and a JPEG thumbnail, `stream` answers a ranged read with `206`, `download` has `Content-Disposition: attachment`; text file named `.mp4` ends `error` / `unsupported_media`; draft aged with an `UPDATE` of `created_at` and `ReconciliationService.runOnce()` ends `error` / `upload_expired`; another user gets `404` on every owner route; public routes answer `404` for a video that is not `ready`. With the worker stopped (`docker compose stop video-worker`) the five tests fail in 7 ms with "No worker is consuming the video-processing queue: start the video-worker service", not by timeout.
+  - Large upload (`RUN_LARGE_UPLOAD_TEST=true`, worker running): 600 MiB in ten parts of 64 MiB, `getObjectSize` equal to the file size, the file is a valid MP4 padded with a `free` box so the worker takes it to a final status. API process RSS before 304 MiB, peak 376 MiB, growth 73 MiB (limit 200 MiB; the threshold stays as the plan set it, 73 MiB is well under it). Without the opt-in the suite is skipped.
+  - `scripts/upload-10gb.sh`, real run against `http://localhost:3000` (API started with `npm run start:dev` for the run and stopped afterwards, worker running, user registered and confirmed through Mailpit): 10,000,000,000 bytes in 150 parts of 64 MiB, started 11:22:20 and ended 11:23:03 (local clock, UTC-3), 43 s in total. Upload 36 s, `complete` answered `202` in 1 s, the video reached a final status 3 s later: `error` / `unsupported_media` (the generated file is zeros, not media; the plan accepts `ready` or `error`). `GET /` answered `200` in 21 of 21 probes taken every 2 s during the run. API container memory (`docker stats --no-stream`): 788.6 MiB before, 791 MiB after the upload (+2.4 MiB). The 10 GB object, the five rows and the open multipart uploads of these runs were removed afterwards.
+  - Defect found and fixed by that real run: the first version of the script piped `dd` into `curl -T -`. `curl` sends stdin with chunked transfer encoding and drops the `Content-Length` header, and storage answers `411 MissingContentLength`; the script then ended without a clear message (pipeline status 141). Each part is now written to a temporary file and sent with `curl -T <file>` (which sets `Content-Length`), the HTTP status of every part is checked, and the file is deleted after each part. Re-run with 70,000,000 bytes (2 parts) and then with the full 10 GB, both `EXIT=0`. This path is not covered by Jest (the Jest suites send parts from Node), so only the manual run could have shown it.
+  - `npm run test:e2e -- --runInBand` with the worker running: 11 suites passed, 1 skipped (the opt-in one), 107 tests passed, 215 s. The other e2e suites, which use the real queue, pass with the worker up: the `video-worker` no longer has to be stopped for them (this replaces the note in SI-03.14 to SI-03.16). Afterwards `videos` had 0 rows, Redis had no `bull:video-processing` job key, and no object or open multipart upload dated after the run was found in storage.
+  - Not caused by this SI, found while checking leftovers: `videos/videos/` holds thumbnails (`thumb.jpg`) and nine 0-byte open multipart uploads from the integration specs of earlier SIs (`video.processor.integration-spec`, `videos.service.integration-spec` and others, dated 11:36 to 14:04 UTC); one of them dates from the `npm test` of this session. They were left untouched and should be handled in their own task. The `openapi-export.integration-spec.ts` files `openapi-test-*.json` also pile up in the container `/tmp`.
 
 ### SI-03.19 — AI Documentation: CLAUDE.md Files and Architecture Diagram
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files changed: `CLAUDE.md` (backend modules and the `worker` entrypoint in Repository Structure; BullMQ on Redis, `pgsty/silo` and `src/worker/main.ts` in Architecture; no `TBD` left), `nestjs-project/CLAUDE.md` (new `## Videos` section: layout, the seven routes with authentication, status cycle with who performs each transition, worker commands and the two scripts, configuration by reference to `.env.example`, tests and manual checks, FFmpeg policy; `Services:` lists `redis`, `storage`, `storage-init`, `video-worker` and `mailpit`; health checks for Redis, storage and the bucket bootstrap; `docker compose logs video-worker`), `docs/diagrams/software-arch.mermaid` (queue technology `BullMQ (Redis)`, storage technology `pgsty/silo (S3-compatible)`, relations untouched), `.env.example`.
+  - Checked by a script that read the changed files: every path written exists, the npm scripts (`start:worker`, `start:worker:dev`, `openapi:export`, `test:e2e`, `start:dev`), the Compose services and the classes named in the section exist, and each `VIDEO_*`, `STORAGE_*`, `REDIS_*` key and `RUN_LARGE_UPLOAD_TEST` appears in `.env.example`. `grep TBD` on `CLAUDE.md` and `docs/diagrams` returns nothing.
+  - Correction made while checking: `nestjs-project/CLAUDE.md` said `npm run test:e2e` was "already configured" to run in band. `package.json` has `"test:e2e": "jest --config ./test/jest-e2e.json"` with no `--runInBand`, and `jest-e2e.json` does not set it, so the line now says to pass `--runInBand`.
+  - Not touched, outside this scope: the root `CLAUDE.md` still says `next-frontend/` is "not yet initialized" while the directory exists; the diagram relation `Rel(api, storage, "Uploads")` was kept as the plan asks even though the API only signs URLs and the client uploads (the sentence in `CLAUDE.md` says so).
+
+### SI-03.17 to SI-03.19 — suite results and Definition of Done
+- Final verification, run after the last edit (CLAUDE.md fix, lint typing fix, `.env.example` comment), foreground, `video-worker` running, nothing else using the shared database. `npm test` (inside `nestjs-api`, 248 s): 45 suites, 485 tests passed, no open-handle warning. `npm run test:e2e -- --runInBand` (351 s): 11 suites passed, 1 skipped (`videos-large-upload`, opt-in), 107 tests passed. `videos.e2e-spec.ts` took 185 s in that run against 33 to 43 s in the other three runs of this phase; its tests were 0.3 to 1.2 s each, the extra time was outside them (suite boot), the worker log shows it idle and then processing in 1 s, and a rerun of the spec alone took 32 s. Cause not identified; recorded as a transient slow start, not a failure. The opt-in suite run on its own with `RUN_LARGE_UPLOAD_TEST=true` earlier in the session: 1 test passed (33 s).
+- `npx tsc --noEmit`: exit 0. ESLint on `{src,apps,libs,test}/**/*.ts` without `--fix`: the first run reported 2 errors in the new `videos.openapi.integration-spec.ts` (`no-unsafe-member-access`, the request body schema was typed `any`); fixed by typing it `Record<string, unknown>`, then `--quiet` exit 0 (23 warnings, all in the auth specs as before). That spec was re-run after the fix and Prettier: 23 tests passed, and the final `npm test` above covers the change.
+- `docker compose` state left as found at the start: `video-worker` running; the API dev server started only for the 10 GB run was stopped.
