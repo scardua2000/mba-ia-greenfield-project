@@ -1001,32 +1001,32 @@ Every dependency of an SI is listed on its own line; the tree parent is its late
 
 ## Deliverables
 
-- [ ] SI-03.1 — Install a Pinned FFmpeg in the Dev Image and Normalize Line Endings
-- [ ] SI-03.2 — Add Redis, the Storage Server and the Bucket Bootstrap to Docker Compose
-- [ ] SI-03.3 — Pin the New Dependencies and Add the Storage, Queue and Video Configuration
-- [ ] SI-03.4 — Video Entity, Migration and Module Skeleton
-- [ ] SI-03.5 — Storage Module with Multipart, Presigning and Object Access
-- [ ] SI-03.6 — Domain Exceptions, Public Identifier and Draft Creation
-- [ ] SI-03.7 — Endpoint POST /videos
-- [ ] SI-03.8 — Endpoint GET /videos/:publicId/upload
-- [ ] SI-03.9 — Endpoint GET /videos/:publicId/upload/parts/:partNumber
-- [ ] SI-03.10 — Endpoint POST /videos/:publicId/upload/complete
-- [ ] SI-03.11 — Media Service: ffprobe, Container Validation and Thumbnail
-- [ ] SI-03.12 — Worker Entrypoint, Compose Service and Video Processor
-- [ ] SI-03.13 — Reconciliation Sweep
-- [ ] SI-03.14 — Endpoint GET /videos/:publicId
-- [ ] SI-03.15 — Endpoint GET /videos/:publicId/stream
-- [ ] SI-03.16 — Endpoint GET /videos/:publicId/download
-- [ ] SI-03.17 — OpenAPI Document, Exported Spec and Manual Request Examples
-- [ ] SI-03.18 — End-to-End Flow, Proportional Large Upload and the 10 GB Manual Script
-- [ ] SI-03.19 — AI Documentation: CLAUDE.md Files and Architecture Diagram
+- [x] SI-03.1 — Install a Pinned FFmpeg in the Dev Image and Normalize Line Endings
+- [x] SI-03.2 — Add Redis, the Storage Server and the Bucket Bootstrap to Docker Compose
+- [x] SI-03.3 — Pin the New Dependencies and Add the Storage, Queue and Video Configuration
+- [x] SI-03.4 — Video Entity, Migration and Module Skeleton
+- [x] SI-03.5 — Storage Module with Multipart, Presigning and Object Access
+- [x] SI-03.6 — Domain Exceptions, Public Identifier and Draft Creation
+- [x] SI-03.7 — Endpoint POST /videos
+- [x] SI-03.8 — Endpoint GET /videos/:publicId/upload
+- [x] SI-03.9 — Endpoint GET /videos/:publicId/upload/parts/:partNumber
+- [x] SI-03.10 — Endpoint POST /videos/:publicId/upload/complete
+- [x] SI-03.11 — Media Service: ffprobe, Container Validation and Thumbnail
+- [x] SI-03.12 — Worker Entrypoint, Compose Service and Video Processor
+- [x] SI-03.13 — Reconciliation Sweep
+- [x] SI-03.14 — Endpoint GET /videos/:publicId
+- [x] SI-03.15 — Endpoint GET /videos/:publicId/stream
+- [x] SI-03.16 — Endpoint GET /videos/:publicId/download
+- [x] SI-03.17 — OpenAPI Document, Exported Spec and Manual Request Examples
+- [x] SI-03.18 — End-to-End Flow, Proportional Large Upload and the 10 GB Manual Script
+- [x] SI-03.19 — AI Documentation: CLAUDE.md Files and Architecture Diagram
 
 **Full test suites:**
 
-- [ ] Backend tests pass (`docker compose exec nestjs-api npm test -- --runInBand`)
-- [ ] E2E tests pass with the `video-worker` service running (`docker compose exec nestjs-api npm run test:e2e`)
-- [ ] Type/compilation checks pass (`docker compose exec nestjs-api npx tsc --noEmit`, exit code 0)
-- [ ] Lint passes (`docker compose exec nestjs-api npm run lint`)
-- [ ] The opt-in large upload test passes (`docker compose exec -e RUN_LARGE_UPLOAD_TEST=true nestjs-api npm run test:e2e -- videos-large-upload`)
-- [ ] `docker compose up -d` starts `db`, `mailpit`, `redis`, `storage`, `storage-init`, `nestjs-api` and `video-worker`, and `docker compose ps -a` shows `storage-init` exited with code 0
-- [ ] The 10 GB manual script completes and its measurements are recorded in `progress.md` (`scripts/upload-10gb.sh`, run on the host)
+- [x] Backend tests pass (`docker compose exec nestjs-api npm test -- --runInBand`)
+- [x] E2E tests pass with the `video-worker` service running (`docker compose exec nestjs-api npm run test:e2e`)
+- [x] Type/compilation checks pass (`docker compose exec nestjs-api npx tsc --noEmit`, exit code 0)
+- [x] Lint passes (`docker compose exec nestjs-api npm run lint`)
+- [x] The opt-in large upload test passes (`docker compose exec -e RUN_LARGE_UPLOAD_TEST=true nestjs-api npm run test:e2e -- videos-large-upload`)
+- [x] `docker compose up -d` starts `db`, `mailpit`, `redis`, `storage`, `storage-init`, `nestjs-api` and `video-worker`, and `docker compose ps -a` shows `storage-init` exited with code 0
+- [x] The 10 GB manual script completes and its measurements are recorded in `progress.md` (`scripts/upload-10gb.sh`, run on the host)

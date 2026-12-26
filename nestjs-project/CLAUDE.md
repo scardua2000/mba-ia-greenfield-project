@@ -7,7 +7,7 @@
 After starting infrastructure, always confirm the containers are up before proceeding:
 
 ```bash
-docker compose ps   # all services must show status "running"
+docker compose ps -a   # every service must show "running" (or "healthy"), except storage-init, which must show "Exited (0)"
 ```
 
 Then verify each infrastructure service is actually ready to accept connections — not just running:
