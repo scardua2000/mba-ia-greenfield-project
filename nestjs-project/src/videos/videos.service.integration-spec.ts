@@ -32,6 +32,7 @@ import {
   cleanStorageOfVideos,
   createRawS3Client,
   createUserWithChannel,
+  createVideoRow,
 } from '../test/videos-fixtures';
 import { User } from '../users/entities/user.entity';
 import { Video, VideoStatus } from './entities/video.entity';
@@ -41,6 +42,9 @@ import { VideosService } from './videos.service';
 
 const ALL_ENTITIES = [User, Channel, RefreshToken, VerificationToken, Video];
 const TWO_PART_SIZE = 67109864;
+const STORED_BYTES = Buffer.from(
+  Array.from({ length: 2048 }, (_, index) => index % 251),
+);
 
 describe('VideosService (integration: database, storage and Redis)', () => {
   const storageSettings = storageConfig();
@@ -552,5 +556,270 @@ describe('VideosService (integration: database, storage and Redis)', () => {
         accepted: false,
       });
     });
+  });
+
+  describe('getOwnerDetails', () => {
+    const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a]);
+    const INTERNAL_KEYS = [
+      'id',
+      'uploadId',
+      'upload_id',
+      'storageKey',
+      'storage_key',
+      'channelId',
+      'channel_id',
+      'declaredSizeBytes',
+      'declared_size_bytes',
+    ];
+
+    it('should return a draft with every extracted detail null', async () => {
+      const started = await startUpload();
+
+      const details = await service.getOwnerDetails(started.publicId, ownerId);
+
+      expect(details).toMatchObject({
+        publicId: started.publicId,
+        title: 'clip',
+        status: VideoStatus.DRAFT,
+        originalFilename: 'clip.mp4',
+        failureReason: null,
+        durationSeconds: null,
+        width: null,
+        height: null,
+        videoCodec: null,
+        metadata: null,
+        thumbnailUrl: null,
+      });
+      expect(Date.parse(details.createdAt)).not.toBeNaN();
+      expect(Date.parse(details.updatedAt)).not.toBeNaN();
+    });
+
+    it('should return the details of a ready video with a thumbnail URL that serves the image', async () => {
+      const started = await startUpload();
+      const thumbnailKey = `videos/${started.publicId}/thumb.jpg`;
+      await storage.putObject(thumbnailKey, JPEG_BYTES, 'image/jpeg');
+      await videoRepository.update(
+        { public_id: started.publicId },
+        {
+          status: VideoStatus.READY,
+          duration_seconds: 2.5,
+          width: 320,
+          height: 240,
+          video_codec: 'h264',
+          metadata: { container: 'mov,mp4' },
+          thumbnail_key: thumbnailKey,
+        },
+      );
+
+      const details = await service.getOwnerDetails(started.publicId, ownerId);
+
+      expect(details).toMatchObject({
+        status: VideoStatus.READY,
+        durationSeconds: 2.5,
+        width: 320,
+        height: 240,
+        videoCodec: 'h264',
+        metadata: { container: 'mov,mp4' },
+      });
+      expect(new URL(details.thumbnailUrl as string).host).toBe(
+        new URL(storageSettings.publicEndpoint).host,
+      );
+      const response = await sendToPresignedUrl(
+        'GET',
+        details.thumbnailUrl as string,
+      );
+      expect(response.status).toBe(200);
+      expect(response.body.subarray(0, 3)).toEqual(
+        Buffer.from([0xff, 0xd8, 0xff]),
+      );
+    });
+
+    it('should return the failure reason of an error video and no thumbnail URL', async () => {
+      const started = await startUpload();
+      await videoRepository.update(
+        { public_id: started.publicId },
+        {
+          status: VideoStatus.ERROR,
+          failure_reason: 'unsupported_media',
+          thumbnail_key: `videos/${started.publicId}/thumb.jpg`,
+        },
+      );
+
+      const details = await service.getOwnerDetails(started.publicId, ownerId);
+
+      expect(details.status).toBe(VideoStatus.ERROR);
+      expect(details.failureReason).toBe('unsupported_media');
+      expect(details.thumbnailUrl).toBeNull();
+    });
+
+    it('should not return a thumbnail URL for a ready video without a thumbnail key', async () => {
+      const started = await startUpload();
+      await videoRepository.update(
+        { public_id: started.publicId },
+        { status: VideoStatus.READY, thumbnail_key: null },
+      );
+
+      const details = await service.getOwnerDetails(started.publicId, ownerId);
+
+      expect(details.thumbnailUrl).toBeNull();
+    });
+
+    it('should never expose an internal field', async () => {
+      const started = await startUpload();
+      await videoRepository.update(
+        { public_id: started.publicId },
+        {
+          status: VideoStatus.READY,
+          thumbnail_key: `videos/${started.publicId}/thumb.jpg`,
+        },
+      );
+
+      const draftKeys = Object.keys(
+        await service.getOwnerDetails(started.publicId, ownerId),
+      );
+
+      for (const internal of INTERNAL_KEYS) {
+        expect(draftKeys).not.toContain(internal);
+      }
+    });
+
+    it('should throw not found for another channel and for an unknown id', async () => {
+      const started = await startUpload();
+
+      await expect(
+        service.getOwnerDetails(started.publicId, otherUserId),
+      ).rejects.toBeInstanceOf(VideoNotFoundException);
+      await expect(
+        service.getOwnerDetails('aaaaaaaaaaa', ownerId),
+      ).rejects.toBeInstanceOf(VideoNotFoundException);
+    });
+  });
+
+  async function readyVideoWithObject(
+    overrides: Partial<Video> = {},
+  ): Promise<Video> {
+    const video = await createVideoRow(dataSource, ownerChannelId, {
+      status: VideoStatus.READY,
+      ...overrides,
+    });
+    await storage.putObject(video.storage_key, STORED_BYTES, 'video/mp4');
+    return video;
+  }
+
+  describe('getStreamUrl', () => {
+    it('should return a URL that serves ranged reads of the stored object', async () => {
+      const video = await readyVideoWithObject();
+
+      const { url, expiresAt } = await service.getStreamUrl(video.public_id);
+
+      expect(new URL(url).host).toBe(
+        new URL(storageSettings.publicEndpoint).host,
+      );
+      const remaining = Date.parse(expiresAt) - Date.now();
+      expect(remaining).toBeGreaterThan(3570 * 1000);
+      expect(remaining).toBeLessThanOrEqual(3600 * 1000);
+      const response = await sendToPresignedUrl('GET', url, {
+        headers: { Range: 'bytes=0-9' },
+      });
+      expect(response.status).toBe(206);
+      expect(response.headers['content-range']).toMatch(/^bytes 0-9\//);
+      expect(response.body).toEqual(STORED_BYTES.subarray(0, 10));
+    });
+
+    it('should not need an owner: any caller gets the URL', async () => {
+      const video = await readyVideoWithObject();
+
+      await expect(service.getStreamUrl(video.public_id)).resolves.toEqual({
+        url: expect.any(String) as string,
+        expiresAt: expect.any(String) as string,
+      });
+    });
+
+    it.each([VideoStatus.DRAFT, VideoStatus.PROCESSING, VideoStatus.ERROR])(
+      'should throw the same not found for a %s video as for an unknown id',
+      async (status) => {
+        const video = await createVideoRow(dataSource, ownerChannelId, {
+          status,
+        });
+
+        const notReady = await service
+          .getStreamUrl(video.public_id)
+          .catch((error: unknown) => error);
+        const unknown = await service
+          .getStreamUrl('aaaaaaaaaaa')
+          .catch((error: unknown) => error);
+
+        expect(notReady).toBeInstanceOf(VideoNotFoundException);
+        expect(unknown).toBeInstanceOf(VideoNotFoundException);
+        const describeError = (error: unknown) => {
+          const { errorCode, httpStatus, message } =
+            error as VideoNotFoundException;
+          return { errorCode, httpStatus, message };
+        };
+        expect(describeError(notReady)).toEqual(describeError(unknown));
+      },
+    );
+  });
+  describe('getDownloadUrl', () => {
+    it('should return a URL that answers with an attachment and the stored bytes', async () => {
+      const video = await readyVideoWithObject({
+        original_filename: 'holiday.mp4',
+      });
+
+      const { url, expiresAt } = await service.getDownloadUrl(video.public_id);
+
+      const remaining = Date.parse(expiresAt) - Date.now();
+      expect(remaining).toBeGreaterThan(870 * 1000);
+      expect(remaining).toBeLessThanOrEqual(900 * 1000);
+      const response = await sendToPresignedUrl('GET', url);
+      expect(response.status).toBe(200);
+      expect(response.headers['content-disposition']).toMatch(
+        /^attachment; filename="holiday\.mp4"$/,
+      );
+      expect(response.headers['content-type']).toBe('video/mp4');
+      expect(response.body).toEqual(STORED_BYTES);
+    });
+
+    it('should keep video/quicktime for a MOV whatever its file name says', async () => {
+      const video = await readyVideoWithObject({
+        original_filename: 'clip.mp4',
+        content_type: 'video/quicktime',
+      });
+
+      const { url } = await service.getDownloadUrl(video.public_id);
+
+      const response = await sendToPresignedUrl('GET', url);
+      expect(response.headers['content-type']).toBe('video/quicktime');
+    });
+
+    it('should clean a file name with a quote and a line break', async () => {
+      const video = await readyVideoWithObject({
+        original_filename: 'we"ird\r\nname.mp4',
+      });
+
+      const { url } = await service.getDownloadUrl(video.public_id);
+
+      const response = await sendToPresignedUrl('GET', url);
+      expect(response.status).toBe(200);
+      const disposition = response.headers['content-disposition'] as string;
+      expect(disposition).toBe('attachment; filename="weirdname.mp4"');
+      expect(disposition).not.toMatch(/[\r\n]/);
+    });
+
+    it.each([VideoStatus.DRAFT, VideoStatus.PROCESSING, VideoStatus.ERROR])(
+      'should throw not found for a %s video and for an unknown id',
+      async (status) => {
+        const video = await createVideoRow(dataSource, ownerChannelId, {
+          status,
+        });
+
+        await expect(
+          service.getDownloadUrl(video.public_id),
+        ).rejects.toBeInstanceOf(VideoNotFoundException);
+        await expect(
+          service.getDownloadUrl('aaaaaaaaaaa'),
+        ).rejects.toBeInstanceOf(VideoNotFoundException);
+      },
+    );
   });
 });

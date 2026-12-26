@@ -19,6 +19,8 @@ import { ValidationExceptionFilter } from '../src/common/filters/validation-exce
 import { MailService } from '../src/mail/mail.service';
 import { cleanAllTables } from '../src/test/create-test-data-source';
 import { sendToPresignedUrl } from '../src/test/presigned-http';
+import { StorageService } from '../src/storage/storage.service';
+import { Video, VideoStatus } from '../src/videos/entities/video.entity';
 import {
   cleanStorageOfVideos,
   createRawS3Client,
@@ -142,6 +144,36 @@ export async function putPartBytes(
 ): Promise<{ status: number; eTag: string | undefined }> {
   const response = await sendToPresignedUrl('PUT', url, { body: bytes });
   return { status: response.status, eTag: response.headers.etag };
+}
+
+export const READY_OBJECT_BYTES = Buffer.from(
+  Array.from({ length: 2048 }, (_, index) => index % 251),
+);
+
+/**
+ * Creates a video through POST /videos, aborts its open multipart upload and
+ * moves the row to `ready` with a stored object of known bytes.
+ */
+export async function createReadyVideo(
+  ctx: VideosE2eContext,
+  token: string,
+  fileName = 'a.mp4',
+): Promise<StartedUpload> {
+  const started = await startUpload(ctx, token, {
+    fileName,
+    sizeBytes: READY_OBJECT_BYTES.length,
+    contentType: 'video/mp4',
+  });
+  const repository = ctx.dataSource.getRepository(Video);
+  const row = await repository.findOneByOrFail({ public_id: started.publicId });
+  const storage = ctx.app.get(StorageService);
+  await storage.abortMultipartUpload(row.storage_key, started.uploadId);
+  await storage.putObject(row.storage_key, READY_OBJECT_BYTES, 'video/mp4');
+  await repository.update(
+    { id: row.id },
+    { status: VideoStatus.READY, upload_id: null },
+  );
+  return started;
 }
 
 export interface GeneratedMp4 {

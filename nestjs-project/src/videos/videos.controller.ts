@@ -15,17 +15,21 @@ import {
   ApiTags,
   getSchemaPath,
 } from '@nestjs/swagger';
-import { SkipThrottle } from '@nestjs/throttler';
+import { SkipThrottle, Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import type { JwtPayload } from '../auth/auth.types';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
+import { Public } from '../auth/decorators/public.decorator';
 import { ApiErrorEnvelope } from '../common/openapi/api-error-envelope.dto';
 import { CompleteUploadResponseDto } from './dto/complete-upload-response.dto';
 import { CompleteUploadDto } from './dto/complete-upload.dto';
 import { CreateVideoDto } from './dto/create-video.dto';
 import { PartUrlResponseDto } from './dto/part-url-response.dto';
+import { SignedUrlDto } from './dto/signed-url.dto';
 import { StartUploadResponseDto } from './dto/start-upload-response.dto';
 import { UploadStateResponseDto } from './dto/upload-state-response.dto';
+import { VideoDetailsDto } from './dto/video-details.dto';
+import { PUBLIC_VIDEO_THROTTLE } from './public-throttle';
 import { VideosService } from './videos.service';
 
 @ApiTags('videos')
@@ -213,5 +217,91 @@ export class VideosController {
       response.status(200);
     }
     return body;
+  }
+
+  @SkipThrottle()
+  @Get(':publicId')
+  @ApiBearerAuth('access-token')
+  @ApiOperation({
+    summary: 'Get the details and status of a video',
+    description:
+      'Returns the status of the video (draft, processing, ready or error), the details extracted by the worker and, once ready, a short-lived thumbnail URL. Owner only.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Video status and details',
+    type: VideoDetailsDto,
+  })
+  @ApiResponse({
+    status: 401,
+    description: 'Missing or invalid access token',
+    schema: { $ref: getSchemaPath(ApiErrorEnvelope) },
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Unknown video or not the owner',
+    schema: { $ref: getSchemaPath(ApiErrorEnvelope) },
+  })
+  async getDetails(
+    @Param('publicId') publicId: string,
+    @CurrentUser() user: JwtPayload,
+  ): Promise<VideoDetailsDto> {
+    return this.videosService.getOwnerDetails(publicId, user.sub);
+  }
+
+  @Public()
+  @Get(':publicId/stream')
+  @Throttle(PUBLIC_VIDEO_THROTTLE)
+  @ApiOperation({
+    summary: 'Get a short-lived URL to stream a video',
+    description:
+      'Returns a presigned URL from which a player reads a ready video with Range requests. Public: no token needed. Only a video in ready is served.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Presigned stream URL',
+    type: SignedUrlDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Unknown video or not ready',
+    schema: { $ref: getSchemaPath(ApiErrorEnvelope) },
+  })
+  @ApiResponse({
+    status: 429,
+    description: 'Too many requests from this client',
+  })
+  async getStreamUrl(
+    @Param('publicId') publicId: string,
+  ): Promise<SignedUrlDto> {
+    return this.videosService.getStreamUrl(publicId);
+  }
+
+  @Public()
+  @Get(':publicId/download')
+  @Throttle(PUBLIC_VIDEO_THROTTLE)
+  @ApiOperation({
+    summary: 'Get a short-lived URL to download the original file',
+    description:
+      'Returns a presigned URL that makes the browser save the original file under its original name. Public: no token needed. Only a video in ready is served.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Presigned download URL',
+    type: SignedUrlDto,
+  })
+  @ApiResponse({
+    status: 404,
+    description: 'Unknown video or not ready',
+    schema: { $ref: getSchemaPath(ApiErrorEnvelope) },
+  })
+  @ApiResponse({
+    status: 429,
+    description: 'Too many requests from this client',
+  })
+  async getDownloadUrl(
+    @Param('publicId') publicId: string,
+  ): Promise<SignedUrlDto> {
+    return this.videosService.getDownloadUrl(publicId);
   }
 }

@@ -19,8 +19,10 @@ import { sourceKey } from '../storage/storage-keys.util';
 import { StoragePart, StorageService } from '../storage/storage.service';
 import { CompleteUploadResponseDto } from './dto/complete-upload-response.dto';
 import { PartUrlResponseDto } from './dto/part-url-response.dto';
+import { SignedUrlDto } from './dto/signed-url.dto';
 import { StartUploadResponseDto } from './dto/start-upload-response.dto';
 import { UploadStateResponseDto } from './dto/upload-state-response.dto';
+import { VideoDetailsDto } from './dto/video-details.dto';
 import { Video, VideoStatus } from './entities/video.entity';
 import { generatePublicId } from './public-id.util';
 import { VideoQueueService } from './video-queue.service';
@@ -284,6 +286,74 @@ export class VideosService {
       status: VideoStatus.PROCESSING,
       accepted: true,
     };
+  }
+
+  async getOwnerDetails(
+    publicId: string,
+    userId: string,
+  ): Promise<VideoDetailsDto> {
+    const video = await this.getOwnedVideoOrFail(publicId, userId);
+
+    let thumbnailUrl: string | null = null;
+    if (video.status === VideoStatus.READY && video.thumbnail_key) {
+      ({ url: thumbnailUrl } = await this.storage.presignGet(
+        video.thumbnail_key,
+        this.config.streamUrlTtlSeconds,
+      ));
+    }
+
+    return {
+      publicId: video.public_id,
+      title: video.title,
+      status: video.status,
+      failureReason: video.failure_reason,
+      originalFilename: video.original_filename,
+      durationSeconds: video.duration_seconds,
+      width: video.width,
+      height: video.height,
+      videoCodec: video.video_codec,
+      metadata: video.metadata,
+      thumbnailUrl,
+      createdAt: video.created_at.toISOString(),
+      updatedAt: video.updated_at.toISOString(),
+    };
+  }
+
+  async getStreamUrl(publicId: string): Promise<SignedUrlDto> {
+    const video = await this.getReadyOrFail(publicId);
+    const { url, expiresAt } = await this.storage.presignGet(
+      video.storage_key,
+      this.config.streamUrlTtlSeconds,
+    );
+    return { url, expiresAt: expiresAt.toISOString() };
+  }
+
+  async getDownloadUrl(publicId: string): Promise<SignedUrlDto> {
+    const video = await this.getReadyOrFail(publicId);
+    const { url, expiresAt } = await this.storage.presignGet(
+      video.storage_key,
+      this.config.downloadUrlTtlSeconds,
+      {
+        downloadFileName: video.original_filename,
+        contentType: video.content_type,
+      },
+    );
+    return { url, expiresAt: expiresAt.toISOString() };
+  }
+
+  /**
+   * Public lookup with no ownership check. An unknown id and every status
+   * other than `ready` answer the same way, so existence is not leaked.
+   */
+  private async getReadyOrFail(publicId: string): Promise<Video> {
+    const video = await this.videoRepository.findOneBy({
+      public_id: publicId,
+      status: VideoStatus.READY,
+    });
+    if (!video) {
+      throw new VideoNotFoundException();
+    }
+    return video;
   }
 
   private totalPartsOf(video: Video): number {
