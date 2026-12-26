@@ -1,7 +1,7 @@
 # phase-03-videos — Progress
 
 **Status:** in_progress
-**SIs:** 10/19 completed
+**SIs:** 16/19 completed
 
 ### SI-03.1 — Install a Pinned FFmpeg in the Dev Image and Normalize Line Endings
 - **Status:** completed
@@ -108,34 +108,68 @@
 - Not done here by design: the `video-worker` service and the processor (SI-03.12), so a completed video stays `processing` until then; the reconciliation sweep that re-enqueues a `processing` video without a job (SI-03.13).
 
 ### SI-03.11 — Media Service: ffprobe, Container Validation and Thumbnail
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `src/media/media.service.ts` (`probe`, `extractThumbnail`), `media.validation.ts` (`validateContainer`, `thumbnailInstant`), `media.errors.ts` (`UnsupportedMediaError` with a `reason`), `process.util.ts` (`runProcess`, no shell, the source is one argument), `media.module.ts`, `src/test/media-fixtures.ts` (files generated with FFmpeg). Tests: `media.validation.spec.ts`, `process.util.spec.ts`, `media.service.integration-spec.ts` (real ffprobe and ffmpeg).
+  - Only an output ffprobe prints when it reached the bytes and they are not a MOV or MP4 (`Invalid data found when processing input`, `moov atom not found`) becomes `UnsupportedMediaError`. Any other failure (HTTP 403/404, connection refused, DNS, timeout) is rethrown so the job is retried and a good video is not condemned.
+  - A MOV and an MP4 share `format_name`; only `major_brand` tells them apart: `qt  ` is MOV, every other brand is treated as MP4 until real camera and phone files define the list (TD-05, open point 1). The thumbnail is taken at about 10 % of the duration, never before 1 s and never past the end, scaled down to 1280 px wide at most.
 
 ### SI-03.12 — Worker Entrypoint, Compose Service and Video Processor
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `src/worker/main.ts` (standalone application context, no HTTP port), `worker.module.ts`, `video.processor.ts` (`@Processor('video-processing')`), `src/config/config-module.options.ts`, `src/database/typeorm-async.options.ts` and `src/videos/bull-async.options.ts` (extracted from `AppModule` so the API and the worker share one configuration), `VideosModule` now exports `VideoStatusService` and `VideoQueueService`, `package.json` scripts `start:worker` and `start:worker:dev`, `compose.yaml` (`video-worker` service on the same image as `nestjs-api`, and an `x-videos-environment` anchor shared by both so the keys are written once).
+  - Flow: presigned internal GET, `probe`, `validateContainer`, thumbnail to a temporary directory, `putObject`, then `markReady` (guarded from `processing`). The temporary directory is always removed. A video that is not `processing` (or no longer exists) is ignored, so a duplicated job is harmless.
+  - A file that can never be processed (`unsupported_media`, `no_video_stream`, `content_type_mismatch`) goes to `error` with that reason and the job fails with `UnrecoverableError` (one attempt). Any other failure is retried with the queue's backoff; when the attempts are exhausted the `failed` handler marks the video `error` / `processing_failed`. `VIDEO_WORKER_CONCURRENCY` is applied to the worker in `onModuleInit`.
+  - Tests: `video.processor.spec.ts` (mocks), `video.processor.integration-spec.ts` (14 tests on real database, Redis, storage and FFmpeg: valid MP4 and MOV to `ready` with a JPEG thumbnail, a 1920 px video scaled to 1280, MP4 declared MOV and the reverse, text file, audio-only file, a deleted source retried until `processing_failed`, `ready`/`error`/`draft` videos untouched, unknown video, concurrency applied), `worker.module.spec.ts`.
+  - Evidence: `docker compose up -d video-worker` compiles in watch mode (about 2 minutes cold) and logs `Consuming "video-processing" with concurrency 1` and `video-worker started; no HTTP port is open`. The log of an earlier run of the service shows videos reaching `ready` and the three rejection reasons. The exit status seen earlier in `docker compose ps` was a `SIGTERM` from a stop, not a crash. The service is left stopped after the checks so the e2e specs, which use the real queue, are not consumed by it.
+  - Review fix: the integration spec built its `Worker` without the job type, which produced an `any` warning in ESLint; it is now `Worker<ProcessVideoJobData>` (no new warning).
 
 ### SI-03.13 — Reconciliation Sweep
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `src/worker/reconciliation.service.ts` (runs on a timer every `VIDEO_RECONCILE_INTERVAL_SECONDS` inside the worker), registered in `WorkerModule`.
+  - Pass 1 (`expireDrafts`): drafts older than `VIDEO_DRAFT_EXPIRY_HOURS` get their multipart upload aborted (idempotent, see SI-03.5) and move to `error` / `upload_expired` through the guarded transition from `draft`. Pass 2 (`requeueStuckProcessing`): a `processing` video with no live job has its finished job removed and is enqueued again. Both read in batches of 100 with keyset pagination on the id, so a draft that lost its transition to a concurrent request is not read again and the loop cannot spin.
+  - A pass called while another is running returns the running one; a failure in one pass is logged and does not stop the other nor crash the worker; `onModuleDestroy` clears the timer and waits for a pass in progress. Several workers sweeping at once is harmless because every transition is guarded and `enqueue` of an id that already has a job is a no-op.
+  - Tests: `reconciliation.service.spec.ts` (including the failure paths: the `db down` / `redis down` ERROR lines in the suite output come from those tests) and `reconciliation.service.integration-spec.ts` (real database, Redis and storage). The log of the running service shows a first pass: `Reconciliation: 0 draft(s) expired, 0 video(s) re-enqueued`.
+
+### SI-03.11 to SI-03.13 — suite results
+- Run with the three SIs uncommitted (the media, worker and reconciliation files and the `AppModule` refactor were untracked or modified). `npm test` (inside `nestjs-api`, foreground, 198 s): 44 suites, 443 tests passed. `npm run test:e2e -- --runInBand` (98 s): 7 suites, 84 tests passed. `npx tsc --noEmit` exit 0. ESLint on `{src,apps,libs,test}/**/*.ts` without `--fix`: exit 0, 0 errors, 23 warnings, all in the auth specs as before.
+- Helper change in `src/test/videos-fixtures.ts`: `cleanStorageOfVideos` also aborts multipart uploads left under fixture keys (`videos/t000000...`) by an interrupted run, which no row points to.
+- Not done here by design: the read endpoints (SI-03.14 to SI-03.16), the OpenAPI export (SI-03.17), the end-to-end flow with the worker running and the 10 GB script (SI-03.18), and the documentation (SI-03.19).
 
 ### SI-03.14 — Endpoint GET /videos/:publicId
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `src/videos/dto/video-details.dto.ts` (`VideoDetailsDto`, explicit `@ApiProperty` with `nullable` on the optional fields and on `metadata`), `VideosService.getOwnerDetails`, the `@SkipThrottle()` `@Get(':publicId')` handler in `videos.controller.ts` with `@ApiBearerAuth('access-token')`. The mapping is written field by field, so `id`, `upload_id`, `storage_key`, `channel_id` and `declared_size_bytes` can never leak by a later column addition. `thumbnailUrl` is `presignGet(thumbnail_key, VIDEO_STREAM_URL_TTL_SECONDS).url` only for a `ready` video with a `thumbnail_key`; an `error` video with a stale key still answers `null`.
+  - Tests: `videos.service.integration-spec.ts` (`getOwnerDetails`, 6 tests on the real database and storage: draft with null details, ready video whose `thumbnailUrl` has the public host and serves JPEG bytes, error video with its reason and no URL, ready without a key, no internal key in the result, 404 for another channel and an unknown id) and `test/videos-owner-details.e2e-spec.ts` (7 tests, scenarios 1.1 to 2.3 of `specs/videos-owner-details.plan.md`, including 401 without a token and twelve calls answering 200).
+  - Test hygiene: the tests that move a video to `ready` after `POST /videos` leave `upload_id` set on purpose, so `cleanStorageOfVideos` still aborts its multipart upload; nulling it would leave an orphan upload on the storage server.
 
 ### SI-03.15 — Endpoint GET /videos/:publicId/stream
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `src/videos/public-throttle.ts` (`PUBLIC_VIDEO_THROTTLE`, the limit is a function over `videosConfig()` so the environment is read on each request), `src/videos/dto/signed-url.dto.ts` (`SignedUrlDto`), `VideosService.getStreamUrl` and the private `getReadyOrFail` (one query by `public_id` and `status = ready`, so an unknown id and every other status give the same `VideoNotFoundException`), the `@Public() @Throttle(PUBLIC_VIDEO_THROTTLE)` handler with no `@ApiBearerAuth`. `auth.module.ts` was not touched. `JwtAuthGuard` returns before reading the header on a `@Public()` route, so an invalid token sent anyway is ignored.
+  - Tests: `videos.service.integration-spec.ts` (`getStreamUrl`, 5 tests: a ranged GET returns `206` with `Content-Range: bytes 0-9/...` and the first 10 stored bytes, expiry about 3600 s, the same error for draft, processing, error and an unknown id) and `test/videos-stream.e2e-spec.ts` (6 tests: scenarios 1.1 to 3.1 of `specs/videos-stream.plan.md`; with `VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE=5` the statuses are `[200, 200, 200, 200, 200, 429]`).
+  - The 429 of the throttler does not go through the project's error envelope (no filter handles `ThrottlerException`), so the OpenAPI response for 429 has a description and no `ApiErrorEnvelope` schema.
+  - Added `createReadyVideo` and `READY_OBJECT_BYTES` to `test/videos-e2e.helpers.ts` (shared by the stream and download specs): it starts an upload, aborts the multipart upload through `StorageService`, stores 2048 known bytes at the `storage_key` and moves the row to `ready`.
 
 ### SI-03.16 — Endpoint GET /videos/:publicId/download
-- **Status:** pending
-- **Tests:** pending
-- **Observations:** none
+- **Status:** completed
+- **Tests:** passed
+- **Observations:**
+  - Files written: `VideosService.getDownloadUrl` and the `@Public() @Throttle(PUBLIC_VIDEO_THROTTLE)` handler. It reuses `getReadyOrFail`, `SignedUrlDto` and the public throttle of SI-03.15, with `VIDEO_DOWNLOAD_URL_TTL_SECONDS`.
+  - Divergence from the plan text: besides `downloadFileName: original_filename`, the call also passes `contentType: video.content_type`, so `ResponseContentType` is the type stored at upload time instead of the one `StorageService` infers from the file extension (SI-03.5, divergence b). A MOV uploaded with a `.mp4` name keeps `video/quicktime`; the file-name inference stays as the fallback for callers that pass no type.
+  - Tests: `videos.service.integration-spec.ts` (`getDownloadUrl`, 6 tests: `Content-Disposition: attachment; filename="holiday.mp4"` and the same bytes as the stored object, expiry about 900 s, `video/quicktime` kept for a MOV, a name with a quote and a line break answered as `filename="weirdname.mp4"` with no line break, the same 404 for the non-ready statuses and an unknown id) and `test/videos-download.e2e-spec.ts` (5 tests: scenarios 1.1 to 3.1 of `specs/videos-download.plan.md`; the 404 body equals the stream route's; the sixth call in a minute answers 429).
+
+### SI-03.14 to SI-03.16 — suite results
+- Run with SI-03.11 to SI-03.16 uncommitted. `npm test` (inside `nestjs-api`, foreground, 251 s): 44 suites, 460 tests passed (17 new: 6 + 5 + 6). `npm run test:e2e -- --runInBand` (161 s): 10 suites, 102 tests passed (18 new: 7 + 6 + 5). `npx tsc --noEmit` exit 0. ESLint on `{src,apps,libs,test}/**/*.ts` with `--quiet` (errors only): exit 0; the new files are also clean with warnings on.
+- `video-worker` is stopped while the suites run (its `docker compose up -d video-worker` was checked in SI-03.12 and the service stopped afterwards), so the e2e specs that use the real queue are not consumed by it.
+- `openapi.json` was not re-exported here: the new routes and `VideoDetailsDto` / `SignedUrlDto` enter the exported document in SI-03.17. `src/openapi-export.integration-spec.ts` still passes.
+- Not done here by design: the end-to-end flow with the worker running and the 10 GB script (SI-03.18) and the documentation (SI-03.19).
 
 ### SI-03.17 — OpenAPI Document, Exported Spec and Manual Request Examples
 - **Status:** pending
