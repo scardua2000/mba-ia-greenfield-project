@@ -1,17 +1,61 @@
+x-videos-environment: &videos-environment
+  STORAGE_ENDPOINT: ${STORAGE_ENDPOINT:-http://storage:9000}
+  STORAGE_PUBLIC_ENDPOINT: ${STORAGE_PUBLIC_ENDPOINT:-http://localhost:9000}
+  STORAGE_REGION: ${STORAGE_REGION:-us-east-1}
+  STORAGE_BUCKET: ${STORAGE_BUCKET:-videos}
+  STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY}
+  STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY}
+  REDIS_HOST: ${REDIS_HOST:-redis}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+  VIDEO_MAX_SIZE_BYTES: ${VIDEO_MAX_SIZE_BYTES:-10000000000}
+  VIDEO_PART_SIZE_BYTES: ${VIDEO_PART_SIZE_BYTES:-67108864}
+  VIDEO_PART_URL_TTL_SECONDS: ${VIDEO_PART_URL_TTL_SECONDS:-900}
+  VIDEO_STREAM_URL_TTL_SECONDS: ${VIDEO_STREAM_URL_TTL_SECONDS:-3600}
+  VIDEO_DOWNLOAD_URL_TTL_SECONDS: ${VIDEO_DOWNLOAD_URL_TTL_SECONDS:-900}
+  VIDEO_DRAFT_EXPIRY_HOURS: ${VIDEO_DRAFT_EXPIRY_HOURS:-24}
+  VIDEO_RECONCILE_INTERVAL_SECONDS: ${VIDEO_RECONCILE_INTERVAL_SECONDS:-300}
+  VIDEO_PROCESSING_ATTEMPTS: ${VIDEO_PROCESSING_ATTEMPTS:-3}
+  VIDEO_PROCESSING_BACKOFF_MS: ${VIDEO_PROCESSING_BACKOFF_MS:-30000}
+  VIDEO_WORKER_CONCURRENCY: ${VIDEO_WORKER_CONCURRENCY:-1}
+  VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE: ${VIDEO_PUBLIC_RATE_LIMIT_PER_MINUTE:-120}
+
 services:
   nestjs-api:
-    build: 
+    image: streamtube-nestjs-dev
+    build:
       context: .
       dockerfile: Dockerfile.dev
     ports:
       - 3000:3000
     volumes:
       - .:/home/node/app
+    environment: *videos-environment
     depends_on:
       db:
         condition: service_healthy
       mailpit:
         condition: service_started
+      redis:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
+
+  video-worker:
+    image: streamtube-nestjs-dev
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    command: npm run start:worker:dev
+    volumes:
+      - .:/home/node/app
+    environment: *videos-environment
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      storage-init:
+        condition: service_completed_successfully
 
   db:
     image: postgres:17
@@ -32,5 +76,52 @@ services:
     ports:
       - "1025:1025"
       - "8025:8025"
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --maxmemory-policy noeviction --appendonly yes
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  storage:
+    image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: ${STORAGE_ACCESS_KEY}
+      MINIO_ROOT_PASSWORD: ${STORAGE_SECRET_KEY}
+    ports:
+      - "9000:9000"
+    volumes:
+      - storage-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  storage-init:
+    image: pgsty/silo:RELEASE.2026-12-16T00-00-00Z
+    entrypoint: ["sh", "/storage-init.sh"]
+    environment:
+      STORAGE_ENDPOINT: ${STORAGE_ENDPOINT}
+      STORAGE_ACCESS_KEY: ${STORAGE_ACCESS_KEY}
+      STORAGE_SECRET_KEY: ${STORAGE_SECRET_KEY}
+      STORAGE_BUCKET: ${STORAGE_BUCKET}
+      STORAGE_CORS_ORIGIN: ${STORAGE_CORS_ORIGIN}
+    volumes:
+      - ./docker/storage-init.sh:/storage-init.sh:ro
+    depends_on:
+      storage:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  redis-data:
+  storage-data:
 
 

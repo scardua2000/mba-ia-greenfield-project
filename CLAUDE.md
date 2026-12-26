@@ -8,22 +8,22 @@ More info in the project overview: [docs/project-plan.md](docs/project-plan.md)
 
 ## Repository Structure
 
-This is a monorepo with two main areas:
+This is a monorepo with three main areas:
 
-- `nestjs-project/` — Backend API (NestJS 11, TypeScript, Express). Contains modules for users, channels, videos, comments, etc.
+- `nestjs-project/` — Backend API (NestJS 11, TypeScript, Express). Modules: `auth`, `users`, `channels`, `videos`, `storage` (S3 multipart and presigned URLs), `media` (ffprobe and FFmpeg) and `mail`, plus the `worker` entrypoint (`src/worker/main.ts`, a second process with no HTTP port that consumes the video queue). Details in `nestjs-project/CLAUDE.md`.
 - `docs/` — Project documentation, architecture diagrams, and planning.
-- `next-frontend/` (Next.js) — not yet initialized
+- `next-frontend/` — Frontend (Next.js 16, React 19). Implemented so far: the auth screens (`app/(auth)/login`, `signup`, `forgot-password`) and the BFF routes under `app/api/auth/`; there are no video screens yet. Details in `next-frontend/CLAUDE.md`.
 
 ## Architecture (C4 Container Diagram)
 
 See `docs/diagrams/software-arch.mermaid` for the full diagram. Key containers:
 
 - **Frontend** (Next.js) → calls API via REST, streams from Object Storage
-- **API** (Nest.js) → business rules, auth, reads/writes DB, uploads to storage, publishes jobs to queue, sends emails
-- **Video Worker** (FFmpeg) → consumes jobs from queue, processes videos, updates DB and storage
+- **API** (Nest.js) → business rules, auth, reads/writes DB, signs presigned URLs so clients upload the parts straight to storage (the bytes never pass through the API), publishes jobs to queue, sends emails
+- **Video Worker** (`video-worker` service: NestJS standalone process `src/worker/main.ts`, FFmpeg as a child process) → consumes jobs from queue, processes videos, updates DB and storage, runs the reconciliation sweep
 - **Database** (PostgreSQL) → users, channels, videos, comments, likes
-- **Object Storage** (S3/MinIO) → video files and thumbnails
-- **Message Queue** (TBD) → video processing job queue
+- **Object Storage** (`pgsty/silo`, S3-compatible, bucket `videos`) → video files and thumbnails
+- **Message Queue** (BullMQ on Redis, queue `video-processing`) → video processing job queue
 - **Email Service** (SMTP) → account confirmation and password recovery
 
 ## Docker Networking
