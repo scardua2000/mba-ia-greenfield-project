@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   AbortMultipartUploadCommand,
   DeleteObjectCommand,
+  ListMultipartUploadsCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
 import { BullModule } from '@nestjs/bullmq';
@@ -105,12 +106,43 @@ export function createRawS3Client(): S3Client {
   });
 }
 
+// Keys made by `nextPublicId` start with this prefix; a real public id never does.
+const FIXTURE_KEY_PREFIX = 'videos/t000000';
+
+/**
+ * Aborts the multipart uploads left under fixture keys by an interrupted run,
+ * which no video row points to any more.
+ */
+async function abortOrphanFixtureUploads(s3: S3Client): Promise<void> {
+  const { bucket } = storageConfig();
+  // The storage server lists uploads for a whole key or directory prefix only,
+  // so the list is unfiltered and the fixture keys are picked here.
+  const { Uploads } = await s3.send(
+    new ListMultipartUploadsCommand({ Bucket: bucket }),
+  );
+  for (const upload of Uploads ?? []) {
+    if (!upload.Key?.startsWith(FIXTURE_KEY_PREFIX)) {
+      continue;
+    }
+    await s3
+      .send(
+        new AbortMultipartUploadCommand({
+          Bucket: bucket,
+          Key: upload.Key,
+          UploadId: upload.UploadId,
+        }),
+      )
+      .catch(() => undefined);
+  }
+}
+
 /** Aborts open multipart uploads and deletes the objects of every video row. */
 export async function cleanStorageOfVideos(
   dataSource: DataSource,
   s3: S3Client,
 ): Promise<void> {
   const { bucket } = storageConfig();
+  await abortOrphanFixtureUploads(s3);
   const rows = await dataSource.query<
     { storage_key: string; upload_id: string | null }[]
   >('SELECT storage_key, upload_id FROM "videos"');

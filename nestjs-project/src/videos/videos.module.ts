@@ -21,6 +21,6 @@ import { VideosService } from './videos.service';
   ],
   controllers: [VideosController],
   providers: [VideosService, VideoQueueService, VideoStatusService],
-  exports: [TypeOrmModule],
+  exports: [TypeOrmModule, VideoStatusService, VideoQueueService],
 })
 export class VideosModule {}
