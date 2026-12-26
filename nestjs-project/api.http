@@ -118,3 +118,65 @@ Content-Type: {{contentType}}
   "token": "{{resetToken}}",
   "new_password": "new-password123"
 }
+
+
+###
+# ─────────────────────────────────────────────
+# VIDEOS
+# ─────────────────────────────────────────────
+# Fluxo: iniciar upload, enviar as partes direto ao storage, concluir e acompanhar.
+# O worker (docker compose up -d video-worker) precisa estar rodando para o video chegar a ready.
+# Antes de rodar: faca login (secao LOGIN E TOKENS). O @publicId e capturado da resposta do passo 10.
+
+@publicId = {{startUpload.response.body.$.publicId}}
+@partNumber = 1
+
+### 10. Iniciar upload — cria o rascunho e abre o multipart; devolve publicId, uploadId, partSizeBytes e totalParts
+# @name startUpload
+POST {{baseUrl}}/videos
+Authorization: Bearer {{accessToken}}
+Content-Type: {{contentType}}
+
+{
+  "fileName": "clip.mp4",
+  "sizeBytes": 1048576,
+  "contentType": "video/mp4"
+}
+
+
+### 11. Estado do upload — partes ja armazenadas (so enquanto o video esta em draft)
+GET {{baseUrl}}/videos/{{publicId}}/upload
+Authorization: Bearer {{accessToken}}
+
+
+### 12. URL pre-assinada de uma parte — envie os bytes com PUT a url devolvida e guarde o header ETag
+# Exemplo: curl -X PUT --upload-file clip.mp4 -D - "<url>"   (o ETag vem nos headers da resposta)
+GET {{baseUrl}}/videos/{{publicId}}/upload/parts/{{partNumber}}
+Authorization: Bearer {{accessToken}}
+
+
+### 13. Concluir upload — informe todas as partes com o ETag devolvido pelo storage
+# 202 na primeira chamada; repetir devolve 200 sem efeito colateral
+POST {{baseUrl}}/videos/{{publicId}}/upload/complete
+Authorization: Bearer {{accessToken}}
+Content-Type: {{contentType}}
+
+{
+  "parts": [
+    { "partNumber": 1, "eTag": "<ETag da parte 1>" }
+  ]
+}
+
+
+### 14. Detalhes e status do video (dono) — draft, processing, ready ou error
+GET {{baseUrl}}/videos/{{publicId}}
+Authorization: Bearer {{accessToken}}
+
+
+### 15. URL de streaming — publica, sem token; so para video em ready
+# Use a url devolvida com o header Range, por exemplo: curl -H "Range: bytes=0-9" "<url>"
+GET {{baseUrl}}/videos/{{publicId}}/stream
+
+
+### 16. URL de download — publica, sem token; so para video em ready
+GET {{baseUrl}}/videos/{{publicId}}/download

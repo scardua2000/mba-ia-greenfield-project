@@ -514,6 +514,9 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too many requests from this client"
           }
         },
         "security": [
@@ -785,6 +788,153 @@
           "videos"
         ]
       }
+    },
+    "/videos/{publicId}": {
+      "get": {
+        "description": "Returns the status of the video (draft, processing, ready or error), the details extracted by the worker and, once ready, a short-lived thumbnail URL. Owner only.",
+        "operationId": "VideosController_getDetails",
+        "parameters": [
+          {
+            "name": "publicId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Video status and details",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VideoDetailsDto"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid access token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown video or not the owner",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "access-token": []
+          }
+        ],
+        "summary": "Get the details and status of a video",
+        "tags": [
+          "videos"
+        ]
+      }
+    },
+    "/videos/{publicId}/stream": {
+      "get": {
+        "description": "Returns a presigned URL from which a player reads a ready video with Range requests. Public: no token needed. Only a video in ready is served.",
+        "operationId": "VideosController_getStreamUrl",
+        "parameters": [
+          {
+            "name": "publicId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Presigned stream URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedUrlDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown video or not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this client"
+          }
+        },
+        "summary": "Get a short-lived URL to stream a video",
+        "tags": [
+          "videos"
+        ]
+      }
+    },
+    "/videos/{publicId}/download": {
+      "get": {
+        "description": "Returns a presigned URL that makes the browser save the original file under its original name. Public: no token needed. Only a video in ready is served.",
+        "operationId": "VideosController_getDownloadUrl",
+        "parameters": [
+          {
+            "name": "publicId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Presigned download URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignedUrlDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown video or not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests from this client"
+          }
+        },
+        "summary": "Get a short-lived URL to download the original file",
+        "tags": [
+          "videos"
+        ]
+      }
     }
   },
   "info": {
@@ -830,7 +980,35 @@
       },
       "CreateVideoDto": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "fileName": {
+            "type": "string",
+            "description": "Original file name, including its extension. Without the extension it becomes the initial title.",
+            "example": "holiday.mp4",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "sizeBytes": {
+            "type": "integer",
+            "description": "Size of the file in bytes. A size above the configured maximum answers 413.",
+            "example": 104857600,
+            "minimum": 1
+          },
+          "contentType": {
+            "type": "string",
+            "description": "Container type; it decides the stored extension. Any other value answers 415.",
+            "enum": [
+              "video/mp4",
+              "video/quicktime"
+            ],
+            "example": "video/mp4"
+          }
+        },
+        "required": [
+          "fileName",
+          "sizeBytes",
+          "contentType"
+        ]
       },
       "StartUploadResponseDto": {
         "type": "object",
@@ -954,9 +1132,42 @@
           "expiresAt"
         ]
       },
+      "UploadPartDto": {
+        "type": "object",
+        "properties": {
+          "partNumber": {
+            "type": "integer",
+            "description": "Part number, starting at 1.",
+            "example": 1,
+            "minimum": 1
+          },
+          "eTag": {
+            "type": "string",
+            "description": "`ETag` response header that storage returned for the part.",
+            "example": "\"9b2cf535f27731c974343645a3985328\""
+          }
+        },
+        "required": [
+          "partNumber",
+          "eTag"
+        ]
+      },
       "CompleteUploadDto": {
         "type": "object",
-        "properties": {}
+        "properties": {
+          "parts": {
+            "description": "Every part of the upload with the `ETag` storage returned for it. It must match the parts storage holds.",
+            "minItems": 1,
+            "maxItems": 10000,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadPartDto"
+            }
+          }
+        },
+        "required": [
+          "parts"
+        ]
       },
       "CompleteUploadResponseDto": {
         "type": "object",
@@ -979,6 +1190,116 @@
         "required": [
           "publicId",
           "status"
+        ]
+      },
+      "VideoStatus": {
+        "type": "string",
+        "enum": [
+          "draft",
+          "processing",
+          "ready",
+          "error"
+        ]
+      },
+      "VideoDetailsDto": {
+        "type": "object",
+        "properties": {
+          "publicId": {
+            "type": "string",
+            "example": "dQw4w9WgXcQ"
+          },
+          "title": {
+            "type": "string",
+            "example": "holiday"
+          },
+          "status": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/VideoStatus"
+              }
+            ]
+          },
+          "failureReason": {
+            "type": "string",
+            "nullable": true,
+            "example": "unsupported_media",
+            "description": "Why the video ended in error; null in every other status"
+          },
+          "originalFilename": {
+            "type": "string",
+            "example": "holiday.mp4"
+          },
+          "durationSeconds": {
+            "type": "number",
+            "nullable": true,
+            "example": 12.5
+          },
+          "width": {
+            "type": "number",
+            "nullable": true,
+            "example": 1920
+          },
+          "height": {
+            "type": "number",
+            "nullable": true,
+            "example": 1080
+          },
+          "videoCodec": {
+            "type": "string",
+            "nullable": true,
+            "example": "h264"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true,
+            "nullable": true,
+            "description": "Container and stream details extracted by the worker"
+          },
+          "thumbnailUrl": {
+            "type": "string",
+            "nullable": true,
+            "description": "Short-lived presigned URL of the thumbnail; null until the video is ready"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "publicId",
+          "title",
+          "status",
+          "failureReason",
+          "originalFilename",
+          "durationSeconds",
+          "width",
+          "height",
+          "videoCodec",
+          "metadata",
+          "thumbnailUrl",
+          "createdAt",
+          "updatedAt"
+        ]
+      },
+      "SignedUrlDto": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Short-lived presigned URL; no video byte passes through the API"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "url",
+          "expiresAt"
         ]
       },
       "ApiErrorEnvelope": {

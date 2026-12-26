@@ -75,6 +75,10 @@ export class VideosController {
     description: 'The content type is neither video/mp4 nor video/quicktime',
     schema: { $ref: getSchemaPath(ApiErrorEnvelope) },
   })
+  @ApiResponse({
+    status: 429,
+    description: 'Too many requests from this client',
+  })
   async startUpload(
     @CurrentUser() user: JwtPayload,
     @Body() dto: CreateVideoDto,

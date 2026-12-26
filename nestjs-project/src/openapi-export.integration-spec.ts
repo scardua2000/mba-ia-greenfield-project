@@ -110,6 +110,43 @@ describe('exportSpec (integration)', () => {
     }
   });
 
+  it('exports the seven video paths and methods', () => {
+    const paths = document.paths as Record<string, Record<string, unknown>>;
+    const exported = Object.entries(paths)
+      .filter(([path]) => path.startsWith('/videos'))
+      .flatMap(([path, methods]) =>
+        Object.keys(methods).map((method) => `${method} ${path}`),
+      )
+      .sort();
+
+    expect(exported).toEqual(
+      [
+        'post /videos',
+        'get /videos/{publicId}',
+        'get /videos/{publicId}/upload',
+        'get /videos/{publicId}/upload/parts/{partNumber}',
+        'post /videos/{publicId}/upload/complete',
+        'get /videos/{publicId}/stream',
+        'get /videos/{publicId}/download',
+      ].sort(),
+    );
+  });
+
+  it('exports the request bodies of the video routes with their fields', () => {
+    const components = document.components as Record<string, unknown>;
+    const schemas = components.schemas as Record<
+      string,
+      { properties?: Record<string, unknown> }
+    >;
+
+    expect(
+      Object.keys(schemas['CreateVideoDto'].properties ?? {}).sort(),
+    ).toEqual(['contentType', 'fileName', 'sizeBytes']);
+    expect(Object.keys(schemas['CompleteUploadDto'].properties ?? {})).toEqual([
+      'parts',
+    ]);
+  });
+
   it('all auth endpoints have a non-empty summary', () => {
     const paths = document.paths as Record<
       string,

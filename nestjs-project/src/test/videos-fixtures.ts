@@ -12,6 +12,7 @@ import { DataSource } from 'typeorm';
 import { Channel } from '../channels/entities/channel.entity';
 import queueConfig from '../config/queue.config';
 import storageConfig from '../config/storage.config';
+import { thumbnailKey } from '../storage/storage-keys.util';
 import { User } from '../users/entities/user.entity';
 import { Video, VideoStatus } from '../videos/entities/video.entity';
 
@@ -136,7 +137,10 @@ async function abortOrphanFixtureUploads(s3: S3Client): Promise<void> {
   }
 }
 
-/** Aborts open multipart uploads and deletes the objects of every video row. */
+/**
+ * Aborts open multipart uploads and deletes the source and thumbnail objects
+ * of every video row.
+ */
 export async function cleanStorageOfVideos(
   dataSource: DataSource,
   s3: S3Client,
@@ -144,9 +148,14 @@ export async function cleanStorageOfVideos(
   const { bucket } = storageConfig();
   await abortOrphanFixtureUploads(s3);
   const rows = await dataSource.query<
-    { storage_key: string; upload_id: string | null }[]
-  >('SELECT storage_key, upload_id FROM "videos"');
-  for (const { storage_key, upload_id } of rows) {
+    {
+      public_id: string;
+      storage_key: string;
+      thumbnail_key: string | null;
+      upload_id: string | null;
+    }[]
+  >('SELECT public_id, storage_key, thumbnail_key, upload_id FROM "videos"');
+  for (const { public_id, storage_key, thumbnail_key, upload_id } of rows) {
     if (upload_id) {
       await s3
         .send(
@@ -160,6 +169,13 @@ export async function cleanStorageOfVideos(
     }
     await s3.send(
       new DeleteObjectCommand({ Bucket: bucket, Key: storage_key }),
+    );
+    // The worker may write the thumbnail while the row still has no key.
+    await s3.send(
+      new DeleteObjectCommand({
+        Bucket: bucket,
+        Key: thumbnail_key ?? thumbnailKey(public_id),
+      }),
     );
   }
 }

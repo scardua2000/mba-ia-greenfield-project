@@ -205,3 +205,52 @@ export async function generateMp4(): Promise<GeneratedMp4> {
     dispose: () => rm(directory, { recursive: true, force: true }),
   };
 }
+
+/**
+ * A valid MP4 grown to exactly `totalBytes` with a trailing `free` box, which
+ * every demuxer skips. It lets a test upload a multi-part file that FFmpeg
+ * still accepts, without generating megabytes of incompressible video.
+ */
+export async function generatePaddedMp4(
+  totalBytes: number,
+): Promise<GeneratedMp4> {
+  const base = await generateMp4();
+  const paddingBytes = totalBytes - base.bytes.length;
+  if (paddingBytes < 8) {
+    await base.dispose();
+    throw new Error(`totalBytes ${totalBytes} is smaller than the base MP4`);
+  }
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(paddingBytes, 0);
+  header.write('free', 4, 'ascii');
+  return {
+    bytes: Buffer.concat([base.bytes, header, Buffer.alloc(paddingBytes - 8)]),
+    dispose: base.dispose,
+  };
+}
+
+/** Polls GET /videos/:publicId until the status is one of `statuses`. */
+export async function waitForVideoStatus(
+  ctx: VideosE2eContext,
+  token: string,
+  publicId: string,
+  statuses: string[],
+  timeoutMs = 90000,
+): Promise<Record<string, unknown>> {
+  const deadline = Date.now() + timeoutMs;
+  let last: Record<string, unknown> = {};
+  while (Date.now() < deadline) {
+    const response = await request(ctx.app.getHttpServer())
+      .get(`/videos/${publicId}`)
+      .set('Authorization', `Bearer ${token}`)
+      .expect(200);
+    last = bodyOf(response);
+    if (statuses.includes(last.status as string)) {
+      return last;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error(
+    `Video ${publicId} did not reach ${statuses.join(' or ')} in ${timeoutMs} ms; last status ${String(last.status)}`,
+  );
+}
